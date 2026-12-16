@@ -200,11 +200,16 @@ static const uint kLightBinBits = 5;      // log2(kLightWeightBins)
 // bin, those of that bin << 16: ListedCount; .y: the threshold's bin | the lights above it << kLightBinBits |
 // the lights reaching the cell << (kLightBinBits + 6)); the lists (kLightCellEntries per cell, from the
 // strongest bins: a part's entry in LightParts or kNearLamp | a lamp's index in Lamps, asuint(its weight at
-// the cell)); per cell, its lights counted by bin (kLightWeightBins / 2 entries: .x the even bin, .y the odd).
+// the cell)); per cell, its lights counted by bin (kLightWeightBins / 2 entries: .x the even bin, .y the odd);
+// per cell its marks, which last from frame to frame (.x: the frame a point last drew a candidate from it,
+// primary_view.hlsl LightCandidates; .y: the frame its slots were last filled, emissive_lights.hlsl FineCellsPass);
+// the cells to fill this frame (.x; FineCellsPass's list, kLightFineFill of them).
 static const uint kLightCellCounts = kLightGridSlots;
 static const uint kLightCellLists = kLightGridSlots + kLightCells;
 static const uint kLightCellBins = kLightCellLists + kLightCells * kLightCellEntries;
-static const uint kLightGridEntries = kLightCellBins + kLightCells * kLightWeightBins / 2;
+static const uint kLightCellMarks = kLightCellBins + kLightCells * kLightWeightBins / 2;
+static const uint kLightFineList = kLightCellMarks + kLightCells;
+static const uint kLightGridEntries = kLightFineList + kLightCells;
 static const uint kNearLamp = 0x80000000;
 
 // A weight's bin: its octave (the float's exponent), from 2^-24 (bin 0, and all below) to 2^7 (bin 31, and all
@@ -310,7 +315,8 @@ static const uint kLightTreeLeaves = 54;     // its leaves: the parts, then the 
 static const uint kLightTreeSorted = 55;     // those the sort took (at most its size)
 static const uint kLightTreeRoot = 56;       // its root: a node, kTreeLeaf | a leaf, or kTreeNone
 static const uint kLightLevelFill = 57;      // the grid's coarse cells to fill this frame (pass 20's list)
-static const uint kLightCounterWords = 58;   // the words the reset pass clears
+static const uint kLightFineFill = 58;       // its fine cells to fill this frame (pass 22's list)
+static const uint kLightCounterWords = 59;   // the words the reset pass clears
 
 // The parts listed (emissive_lights.hlsl PartsPass, CutoffPass): those of TLAS instances whose origin lies
 // within kLightPartReach metres of the grid's box (beyond it, a part's light reaches none of the grid's

@@ -16,9 +16,11 @@ namespace sert::rt {
 //
 // A texture's descriptor slot is written once, when the texture becomes
 // resident, and never changed while it lives: until then (and when loading
-// fails) users point at a fallback slot. TextureDescriptor() tells which slot
-// to use now; TexturesGeneration() changes whenever any texture became
-// resident, so users know when to look again.
+// fails) users point at a fallback slot. A texture loaded again at another
+// quality (TexturesSetQuality) takes a new slot, and its old one is freed once
+// no frame in flight can sample it. TextureDescriptor() tells which slot to
+// use now; TexturesGeneration() changes whenever any texture became resident,
+// so users know when to look again.
 
 constexpr std::uint32_t kMaxTextureDescriptors = 16384;
 
@@ -39,8 +41,19 @@ enum class TextureFallback : std::uint32_t {
 void TexturesShutdown();
 
 // Any thread. The texture at `path` (absolute), viewed as sRGB when `srgb`;
-// repeated requests return the same id. Loading starts at once.
-[[nodiscard]] std::uint32_t TextureRequest(const std::wstring& path, bool srgb, TextureFallback fallback);
+// `voxel`: a voxel material's, whose detail follows the voxels' quality
+// (TexturesSetQuality). Repeated requests return the same id. Loading starts
+// at once.
+[[nodiscard]] std::uint32_t TextureRequest(const std::wstring& path, bool srgb, TextureFallback fallback,
+                                           bool voxel = false);
+
+// Any thread. The detail of the file textures, for models and for voxels, as
+// the game's texture qualities (MyTextureQuality: 0 low, 1 medium, 2 high, the
+// default; -1 leaves one as it is): as in the game, low leaves out a
+// texture's two largest mips and medium its largest, but not on textures 32
+// texels wide or high or smaller. Resident textures of another detail are
+// read again and keep serving until their replacement is resident.
+void TexturesSetQuality(int models, int voxels);
 
 // Render thread. A texture the game renders into (an LCD screen's content,
 // MyUserGeneratedTexture): mirrored by a copy of its first mip into a shared

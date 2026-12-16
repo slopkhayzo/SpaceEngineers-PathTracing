@@ -76,6 +76,11 @@
 // Probe pixels (up to 8, Probes) record what their ray found in Stats after the
 // counters (modes 4-6), for the log.
 //
+// Built twice (CMakeLists.txt): the full shader, and the lean variant (SERT_LEAN
+// 1) that rt_core.cpp traces the lit views with when nothing reads the
+// statistics (LeanTrace): no statistics or probe records, and the lit modes
+// alone (ViewMode), so that the compiler drops the debug views' code.
+//
 // The material formulas follow what the game's G-buffer shaders compute
 // (normal map, Toksvig gloss, paint by HSV key color), written anew here.
 
@@ -83,18 +88,6 @@
 #include "lights.hlsli"
 RWByteAddressBuffer LightTree : register(u27);  // the light tree (emissive_lights.hlsl builds it), read here
 #include "light_tree.hlsli"
-
-// An entry of the game's voxel material table (scene.cpp VoxelMaterialRecord;
-// TriplanarMaterialConstants' StandardTiling and color_far3).
-struct VoxelMaterial
-{
-    float4 DistanceAndScale;  // initial scale, initial distance, scale multiplier, distance multiplier
-    float4 Far1;              // scale, distance (0: off), texture index; TilingScale
-    float4 Far2;              // scale, distance, texture index
-    float4 Far3;              // scale, distance, texture index
-    float4 ColorFar3;         // the color beyond the far textures
-    uint4 Textures[5];        // descriptor slots: component (cm, ng, ext) * 6 + distance * 2 + axis (XZnY, Y)
-};
 
 Texture2D<float> ViewZ : register(t0);
 Texture2D<float4> NormalRoughness : register(t1);
@@ -115,7 +108,6 @@ Texture2D<float4> EnvironmentClose : register(t10);
 // them the light list's, emissive_lights.hlsl), then the probe records
 // (kProbeOffset).
 RWByteAddressBuffer Stats : register(u1);
-StructuredBuffer<VoxelMaterial> VoxelMaterials : register(t8);
 // Per TLAS instance, three float4: its transform in the previous recorded frame, around that frame's camera
 // (scene.cpp, expand_blocks.hlsl): where a moving object's surface was (motion vectors).
 StructuredBuffer<float4> PreviousTransforms : register(t16);
@@ -133,6 +125,11 @@ RWTexture2D<float> RrSpecularHitDistance : register(u25);  // the specular bounc
 // The game's reverse-Z depth of what each pixel shows, for FSR and frame generation (Ray Reconstruction's view and
 // UpscaleInputs; 0 for the sky).
 RWTexture2D<float> UpscaleDepth : register(u29);
+// Glass reflections (GlassReflection): this frame's, which the patched glass shader of the game reads (rgb the reflected
+// light, a the glass's view depth; 0: no glass), its history (written, and the previous frame's read).
+RWTexture2D<float4> GlassHistory : register(u30);
+RWTexture2D<float4> GlassOutput : register(u31);
+Texture2D<float4> PreviousGlass : register(t19);
 // Per geometry record (its index x 4): OpenGeneration once the camera saw one of its surfaces through a face of
 // their own object (rt_core.cpp seenThrough): the pixels that show its surfaces look whether they are seen so.
 RWByteAddressBuffer SeenThrough : register(u26);
@@ -152,6 +149,23 @@ struct ProjectedDecal
 };
 StructuredBuffer<ProjectedDecal> ProjectedDecals : register(t18);
 
+#ifndef SERT_LEAN
+#define SERT_LEAN 0
+#endif
+// The statistics (Count, the counters written directly) and the probe records: the full shader's alone.
+static const bool kStatistics = SERT_LEAN == 0;
+
+// The view mode (Mode). The lean variant knows the lit views alone: 11 (Ray Reconstruction's inputs) and 7, which
+// stands for the other lit modes rt_core.cpp traces with it (8 and 12 are the lit view's light, as 7's, in this pass).
+uint ViewMode()
+{
+#if SERT_LEAN
+    return Mode == 11 ? 11u : 7u;
+#else
+    return Mode;
+#endif
+}
+
 static const uint kNoProbe = 0xFFFFFFFF;
 static const uint kMaxProbes = 8;
 static const uint kProbeOffset = 512;  // bytes: after the 128 counters (rt_core.cpp kProbeOffset)
@@ -159,6 +173,49 @@ static const uint kProbeOffset = 512;  // bytes: after the 128 counters (rt_core
 // (RecordProbeCandidates).
 static const uint kProbeBytes = 192;
 static const uint kProbeCandidates = 6;
+
+// SkipRays (diagnostics, [Debug] SkipRays): parts of the lit view's work left out, so that a report window times the
+// rest. The pixel's sun shadow ray (its light as if unshadowed); its lamp or emitter sample; the diffuse bounce; the
+// specular bounce; the light at the bounces' hits (the sun and the lamps there: the bounces only find their hits);
+// the bounces' hits' materials (a flat grey). The last bit is no saving but the old way, for the A/B: the bounces'
+// hits on voxels shaded in full, as the camera's are, rather than by ShadeVoxelLite.
+static const uint kSkipSunShadow = 1;
+static const uint kSkipLightSample = 2;
+static const uint kSkipDiffuseBounce = 4;
+static const uint kSkipSpecularBounce = 8;
+static const uint kSkipBounceLight = 16;
+static const uint kSkipBounceMaterial = 32;
+static const uint kFullVoxelBounces = 64;
+// The grass's own shade left out (GrassLayer); the specular bounce traced on rough surfaces too (the old way, for the
+// A/B of the rough shortcut: TraceLevel.roughGloss).
+static const uint kSkipGrassLayer = 128;
+static const uint kFullSpecularBounces = 256;
+
+// Quality levels ([RayTracing] TracingQuality, the Path tracing screen; TraceQuality 0 high, 1 medium, 2 low): what a
+// lit pixel spends on its light. High is the full path, as before the levels. Medium draws half as many new light
+// candidates (the samples reused from the previous frame and a neighbour still stand for as many frames of them:
+// ReservoirCap) and half as many at the bounces' hits, and lets dielectrics up to gloss 0.5 take their reflection from
+// the diffuse bounce's sample. Low also gives every dielectric its reflection from that sample (metals keep a ray of
+// their own) and traces the diffuse bounce on half the lit pixels, picked at random each frame and weighted by two:
+// the same light on average, noisier, which the denoiser smooths. The camera's rays, the sun's shadow ray and the
+// light sample's shadow ray stay at every level.
+struct TraceLevel
+{
+    uint lightCandidates;   // new light candidates per lit pixel (SampledLight)
+    uint bounceCandidates;  // new light candidates at a bounce's hit (BounceLight)
+    float roughGloss;       // dielectrics below this gloss take their reflection from the diffuse bounce's sample
+    float diffuseShare;     // the share of the lit pixels that trace the diffuse bounce (weighted by its inverse)
+};
+
+TraceLevel QualityLevel()
+{
+    TraceLevel level;
+    level.lightCandidates = TraceQuality == 0 ? 8 : 4;
+    level.bounceCandidates = TraceQuality == 0 ? 4 : 2;
+    level.roughGloss = TraceQuality == 0 ? 0.3 : TraceQuality == 1 ? 0.5 : 2.0;  // 2: every dielectric
+    level.diffuseShare = TraceQuality >= 2 ? 0.5 : 1.0;
+    return level;
+}
 
 // compute_screen_ray (Frame.hlsli): view-space direction with z = -1.
 float3 ScreenRay(float2 uv)
@@ -353,6 +410,7 @@ static const uint kShadeTextureOffset = 1;  // the pattern offset of deformed cu
 static const uint kShadeArmorFrame = 2;     // their per-pixel tangent frame
 static const uint kShadeMultipliers = 4;    // TextureDebugMultipliers
 static const uint kShadeAll = 7;
+static const uint kShadeLite = 8;           // a bounce's hit: voxels by ShadeVoxelLite
 
 // The mesh's vertex layout has bones (MyVertexLayoutInfo.HasBonesInfo: bone
 // indices and weights in VB0), as armor has.
@@ -501,9 +559,9 @@ uint VoxelTexture(VoxelMaterial m, uint component, uint distance, uint axis)
     return m.Textures[index / 4][index % 4];
 }
 
-// SampleTriplanarDistance: one distance band's textures (or the far color).
-VoxelSample SampleVoxelDistance(VoxelMaterial m, float3 texcoords, float3 weights, int forced, float scale,
-                                float bandDistance, float3 offset, float lodBase)
+// The textures a distance band takes (0 near, 1 far1, 2 far2, 3 and above: the far color) and their scale (`scale`
+// the band's own, replaced by the far settings' beyond their distances).
+int VoxelBandTextures(VoxelMaterial m, float bandDistance, inout float scale)
 {
     int textureIndex = 0;
     if (m.Far1.y > 0 && bandDistance >= m.Far1.y)
@@ -521,6 +579,14 @@ VoxelSample SampleVoxelDistance(VoxelMaterial m, float3 texcoords, float3 weight
         scale = m.Far3.x;
         textureIndex = (int)m.Far3.z;
     }
+    return textureIndex;
+}
+
+// SampleTriplanarDistance: one distance band's textures (or the far color).
+VoxelSample SampleVoxelDistance(VoxelMaterial m, float3 texcoords, float3 weights, int forced, float scale,
+                                float bandDistance, float3 offset, float lodBase)
+{
+    int textureIndex = VoxelBandTextures(m, bandDistance, scale);
     VoxelSample result;
     result.cm = float4(m.ColorFar3.xyz, 0);
     result.ng = float4(0.5, 0.5, 1, 0);
@@ -623,6 +689,51 @@ MaterialSample ShadeVoxel(Surface surface, float4 instance, float4 extra)
     return result;
 }
 
+// ShadeVoxel for a bounce's hit, whose light the bounce's wide cone spreads and the denoiser averages: the triangle's
+// strongest material, the distance band nearer its distance, its strongest projection, one read of each texture (no
+// tiling offsets) and the interpolated vertex normal (no normal map). Three texture reads where ShadeVoxel takes 18
+// for one material in one band and up to 162 for three materials across two bands, at every bounce of every pixel
+// that meets terrain.
+MaterialSample ShadeVoxelLite(Surface surface, float4 instance, float4 extra)
+{
+    float3 voxelOffset = instance.xyz;
+    float voxelScale = extra.z > 0 ? extra.z : 1;
+    float3 weights = TriplanarWeights(surface.objectNormal);
+    uint axis = weights.x >= weights.y && weights.x >= weights.z ? 0 : weights.y >= weights.z ? 1 : 2;
+    float3 w = surface.voxelWeights;
+    uint strongest = w.x >= w.y && w.x >= w.z ? 0 : w.y >= w.z ? 1 : 2;
+    VoxelMaterial m = VoxelMaterials[min(surface.voxelMaterials[strongest], VoxelMaterialCount - 1)];
+    float distance = surface.cameraDistance;
+    float4 settings = m.DistanceAndScale * float4(2, 2, 2, 4);
+    float4 bands = DistanceBands(distance, settings);
+    bool farBand = saturate(((distance - bands.x) / (bands.y - bands.x) - 0.25) / 0.75) >= 0.5;
+    float scale = farBand ? bands.w : bands.z;
+    int textureIndex = VoxelBandTextures(m, farBand ? bands.y : bands.x, scale);
+    float3 offset = farBand ? voxelOffset : step(settings.y, distance) * voxelOffset;
+    float4 cm = float4(m.ColorFar3.xyz, 0);
+    float4 ng = float4(0.5, 0.5, 1, 0);
+    float4 ext = float4(1, 0, 0, 0);
+    if (textureIndex < 3)
+    {
+        uint d = (uint)min(2, textureIndex);
+        float3 uvw = (surface.objectPosition * voxelScale + offset) / scale;
+        float2 uv = axis == 0 ? uvw.zy : axis == 1 ? uvw.xz : uvw.xy;
+        uint projection = axis == 1 ? 1 : 0;  // X and Z read the XZnY textures, Y the Y ones
+        float lod = surface.footprint - log2(scale);
+        cm = saturate(SampleTexture(VoxelTexture(m, 0, d, projection), uv, lod));
+        ng = SampleTexture(VoxelTexture(m, 1, d, projection), uv, lod);
+        ext = SampleTexture(VoxelTexture(m, 2, d, projection), uv, lod);
+    }
+    MaterialSample result = (MaterialSample)0;
+    result.normal = surface.normal;
+    result.baseColor = ColorShift(cm.rgb, surface.colorShift);
+    result.metalness = cm.w;
+    result.gloss = ng.w;
+    result.ao = ext.x;
+    result.emissive = ext.y;
+    return result;
+}
+
 // `instance` and `extra`: the hit instance's two InstanceData entries.
 MaterialSample ShadeMaterial(Surface surface, float4 instance, float4 extra, uint options)
 {
@@ -630,7 +741,10 @@ MaterialSample ShadeMaterial(Surface surface, float4 instance, float4 extra, uin
     result.normal = surface.normal;
     if (Kind(surface.record) == 2 && VoxelMaterialCount != 0 && surface.hasAttributes)
     {
-        result = ShadeVoxel(surface, instance, extra);
+        if ((options & kShadeLite) != 0)
+            result = ShadeVoxelLite(surface, instance, extra);
+        else
+            result = ShadeVoxel(surface, instance, extra);
         if ((options & kShadeMultipliers) != 0)
             result = ApplyGameMultipliers(result);
         return result;
@@ -959,6 +1073,8 @@ bool Upscaled() { return Width != GBufferWidth || Height != GBufferHeight; }
 
 uint ProbeAt(uint2 pixel)
 {
+    if (!kStatistics)
+        return kNoProbe;  // the lean variant records none (rt_core.cpp traces probes with the full shader)
     [unroll]
     for (uint p = 0; p < kMaxProbes; ++p)
     {
@@ -1055,6 +1171,104 @@ float3 OctahedralDecode(float2 e)
     float t = saturate(-n.z);
     n.xy += float2(n.x >= 0 ? -t : t, n.y >= 0 ? -t : t);
     return normalize(n);
+}
+
+// A grass pixel's surface as the game's G-buffer holds it (GrassTraced): the game's foliage pass draws its blades from
+// points it streams out of the terrain each frame, with no triangles to mirror, and writes their color, gloss and a
+// normal (the ground's under the blade's normal map); no metalness, no AO (1), no emission (Foliage/Foliage.hlsl).
+MaterialSample GrassMaterial(uint2 texel)
+{
+    float4 normalRoughness = NormalRoughness[texel];
+    float4 baseColorMetalness = BaseColorMetalness[texel];
+    MaterialSample m = (MaterialSample)0;
+    m.normal = OctahedralDecode(normalRoughness.xy);
+    m.gloss = 1 - normalRoughness.z;
+    m.baseColor = baseColorMetalness.rgb;
+    m.metalness = baseColorMetalness.a;
+    m.ao = 1;
+    return m;
+}
+
+// --- Grass's own shade ---------------------------------------------------------------------------------------------
+//
+// Grass shades itself and the ground under it (GrassShade, the GrassShadows setting): light reaching a blade low in a
+// tuft, or the ground between tufts, crosses the blades above. The game's foliage pass makes its blades every frame
+// from points it streams out of the terrain, turned toward the camera, so there are no blades to mirror (made by the
+// rays from the terrain they cost tens of milliseconds in a meadow); the trace takes the grass as a layer over the
+// terrain instead, as tall as its cards and as dense as the game grows them, which light crosses fading with the
+// length (exp(-density x card width x kGrassCover x length)). A grass pixel lies as deep in it as the game's blade the
+// camera's ray met (its G-buffer depth) lies below the layer's top, over the terrain the ray finds behind it; the
+// ground at the layer's bottom.
+
+static const float kGrassCover = 0.25;  // the share of a card its blades cover, seen across it
+
+struct GrassLayer
+{
+    float extinction;  // per metre crossed; 0: no grass
+    float depth;       // metres of grass above the point
+    float3 up;         // the terrain's normal
+};
+
+// The share of its blades the game still draws at `steps` (Foliage/Foliage.hlsl GetSkip: the distance over the far
+// clip's scaling length x the cell's foliage multiplier x 16): it thins them out with distance, keeping 3/4, 1/2,
+// 1/4 ... down to 1/32, while their cards grow (clipping_scaling.w). Between two steps the blades left out shrink away
+// (its distFraction): the share eases from one step's to the next.
+float GrassKeptShare(float steps)
+{
+    static const float kept[16] = {1, 0.75, 0.75, 0.5, 0.25, 0.125, 0.125, 0.0625, 0.0625, 0.03125, 0.03125, 0.03125,
+                                   0.03125, 0.03125, 0.03125, 0.03125};
+    float clamped = clamp(steps, 0, 15);
+    uint step = (uint)clamped;
+    return lerp(kept[step], kept[min(step + 1, 15)], clamped - step);
+}
+
+// The grass on terrain `s` (a voxel triangle the camera's ray met at `distance` metres; `voxelScale` its cell's,
+// 2^LOD) over a point `height` metres above it.
+GrassLayer GrassLayerAt(Surface s, float voxelScale, float distance, float height)
+{
+    GrassLayer layer = (GrassLayer)0;
+    layer.up = s.geometricNormal;
+    float4 clip = Game.Foliage.clipping_scaling;  // the game's far clip of grass, then its scaling's start, length, end
+    if (Kind(s.record) != 2 || VoxelMaterialCount == 0 || !(clip.x > 0) || distance >= clip.x)
+        return layer;
+    // The game's grass at this distance (Foliage/Foliage.hlsl): its cards grow to half again as tall halfway to the
+    // far clip and shrink to nothing there; coarser cells grow 1 / 8^LOD as many (FoliageMultiplier on their own
+    // area).
+    float critical = clip.x * 0.5;
+    float grow = min(0.5 * smoothstep(0, critical, distance) + 1,
+                     1.5 * smoothstep(0, clip.x - critical, clip.x - distance));
+    grow *= lerp(1, clip.w, saturate((distance - clip.y) / max(clip.z, 1e-3)));
+    float tall = 0;
+    float extinction = 0;
+    [unroll]
+    for (uint i = 0; i < 3; ++i)
+    {
+        float weight = s.voxelWeights[i];
+        if (weight > 0)
+        {
+            float4 foliage = VoxelMaterials[min(s.voxelMaterials[i], VoxelMaterialCount - 1)].Foliage;
+            tall += weight * foliage.y;
+            extinction += weight * foliage.z * foliage.x * kGrassCover;
+        }
+    }
+    float scale = max(voxelScale, 1);
+    // As many blades as the game still draws here (GrassKeptShare; its foliage multiplier is 1 / the cell's scale), as
+    // wide as it draws them (grow).
+    float kept = GrassKeptShare(distance / max(clip.z, 1e-3) / scale * 16);
+    layer.extinction = extinction * kept * grow / (scale * scale * scale);
+    // The point within the layer: a blade's height from its G-buffer depth can stray where the mirrored terrain lies
+    // off the game's (coarser cells).
+    float top = tall * grow;
+    layer.depth = top - clamp(height, 0, top);
+    return layer;
+}
+
+// The share of the light from `direction` that crosses the grass above the point.
+float GrassTransmittance(GrassLayer layer, float3 direction)
+{
+    if (!(layer.extinction > 0) || !(layer.depth > 0))
+        return 1;
+    return exp(-layer.extinction * layer.depth / max(dot(normalize(direction), layer.up), 0.2));
 }
 
 float3 HashColor(uint value)
@@ -1183,9 +1397,9 @@ float3 EnvironmentBrdf(float3 f0, float roughness, float nv)
 
 // The sun's light (the game's sun term) on a surface at `position`, seen from
 // V, if one ray toward a point of the sun's disc is free; AO as the game's.
-// The diffuse part without the albedo, the specular part.
+// The diffuse part without the albedo, the specular part. `traceShadow` false: as if free (SkipRays' timing).
 void SunLight(float3 position, float3 geometricNormal, MaterialSample m, float3 V, inout uint seed,
-              out float3 diffuse, out float3 specular, uint self)
+              out float3 diffuse, out float3 specular, uint self, bool traceShadow = true)
 {
     float3 toSun = normalize(-Game.Light.directionalLightVec);
     float3 f0 = lerp(0.04, m.baseColor, m.metalness);
@@ -1196,7 +1410,8 @@ void SunLight(float3 position, float3 geometricNormal, MaterialSample m, float3 
         return;
     float discRadius = clamp(acos(saturate(Game.Light.SunDiscInnerDot)), 0.002, 0.05);
     float3 toDisc = ConeDirection(toSun, discRadius, Random(seed), Random(seed));
-    float shadow = dot(toDisc, geometricNormal) > 0 && !Occluded(position, toDisc, FarPlane, 0, self) ? 1 : 0;
+    float shadow = dot(toDisc, geometricNormal) > 0 && (!traceShadow || !Occluded(position, toDisc, FarPlane, 0, self))
+                 ? 1 : 0;
     shadow = 1 - (1 - shadow) * (1 - Game.Light.shadowFadeout);
     float lightAO = saturate(1 - (1 - m.ao) * Game.Light.aoDirLight);
     diffuse *= shadow * lightAO;
@@ -1220,8 +1435,9 @@ float3 SpecularDirection(float3 N, float3 V, float gloss, float u1, float u2)
 // emissive_lights.hlsl: emissive triangles and the game's lamps), resampled
 // after ReSTIR DI, for points inside the light grid (farther ones leave
 // emitters to the paths that hit them, and the game's lamp passes light them;
-// with the light tree the grid's coarse levels reach every point):
-// kLightCandidates new candidates from the point's light-grid cell (a uniform
+// with the light tree the grid's coarse levels reach every point): the
+// quality level's new candidates (TraceLevel.lightCandidates, 8 at high) from
+// the point's light-grid cell (a uniform
 // point of a triangle, a point of a lamp's disc), and the samples the previous
 // lit frame kept near this point (at a pixel of its 4x4 tile there, permuted
 // from frame to frame: RTXDI's permutation sampling) and at a neighbour of it
@@ -1235,16 +1451,17 @@ float3 SpecularDirection(float3 N, float3 V, float gloss, float u1, float u2)
 // partly shadowed points too bright).
 //
 // Ray Reconstruction assumes samples uncorrelated in space and time, so the
-// reuse is short (kReservoirCap, kNeighbourCap) and permuted: with 20 frames of
+// reuse is short (ReservoirCap, NeighbourCap) and permuted: with 20 frames of
 // candidates per kept sample whole regions kept one light's sample for many
 // frames (the lights of a room did not blend). The boiling filter (after RTXDI's)
 // does not keep a sample whose contribution weight stands far above its wave's:
 // a light that a lucky candidate found, which the reuse would spread as a
 // blotch (RTXDI drops it; here it is still shaded this frame, unbiased).
 
-static const uint kLightCandidates = 8;
-static const uint kReservoirCap = 32;     // candidates a kept sample of this point stands for (4 frames of them)
-static const uint kNeighbourCap = 16;     // those a neighbour's sample stands for
+// The candidates a kept sample of this point stands for (4 frames of the level's new ones: 32 at high), those a
+// neighbour's sample stands for (2 frames).
+uint ReservoirCap(TraceLevel level) { return 4 * level.lightCandidates; }
+uint NeighbourCap(TraceLevel level) { return 2 * level.lightCandidates; }
 static const float kReuseRadius = 16;     // pixels: how far the neighbour whose sample is reused lies
 static const float kBoilingFactor = 40;   // a sample's contribution weight over the average of its wave's others
 static const bool kLightDiagnostics = false;  // where the shadow rays of light samples stop (statistics 32-35)
@@ -1315,26 +1532,31 @@ uint LightCell(float3 position)
 
 static uint g_levelDraws = 0;  // this thread's candidates from the light grid's coarse levels (statistic 120)
 static uint g_levelWalks = 0;  // of them, those drawn from the light tree itself: their cell not filled (121)
+static uint g_fineWalks = 0;   // its candidates from the fine level drawn from the tree: their cell not filled (127)
 
 // `count` new candidates (a uniform point of a triangle, a point of a lamp's disc), weighed by their unshadowed
 // diffuse contribution at `position` (LightTarget) over their probability: from the slots of the light-grid
 // cells around `position`, with the light tree (LightTreeOn) beyond the fine level those of its coarse levels
-// (light_tree.hlsli), each candidate's cell marked as taken (the next frames fill it: emissive_lights.hlsl pass
-// 20); where this frame did not fill it, from the tree itself (TreeLight, by importance at the point). Each
-// candidate's cell is the one of a point up to half a cell from `position` on each axis (a stochastic blend of the
-// cells: their borders do not show; emissive_lights.hlsl builds each cell for the points that far from it,
-// kLightCellReach).
+// (light_tree.hlsli), each candidate's cell marked as taken (the next frames fill it: emissive_lights.hlsl passes
+// 20 and 22; with the tree, the fine level fills only the cells taken too); where this frame did not fill it, from
+// the tree itself (TreeLight, by importance at the point). Each candidate's cell is the one of a point up to half a
+// cell from `position` on each axis (a stochastic blend of the cells: their borders do not show;
+// emissive_lights.hlsl builds each cell for the points that far from it, kLightCellReach).
 void LightCandidates(inout LightChoice choice, uint count, float3 position, float3 N, float3 geometricNormal,
                      inout uint seed)
 {
     choice.candidates += count;
     uint level = LightTreeOn != 0 ? PointLevel(position) : 0;
     float levelCellSize = level != 0 ? LevelCellSize(level) : 0;
-    uint markedCell = kNoLight;  // the coarse cell this point marked last (one mark per cell)
+    // A cell's mark (taken: the frame a point last took it) is stored only where it is not this frame's yet: once
+    // per cell and frame, nearly, not per candidate (a store per candidate, from many threads to the same few
+    // lines, made Red Ship's traced pass 2 ms slower, 7.5 ms instead of 5.5, at 1920x1080 native on an RTX 4090).
+    uint markedCell = kNoLight;  // the cell of its level this point marked last (one mark per cell)
     for (uint c = 0; c < count; ++c)
     {
         uint index = kNoLight;
         float choiceWeight = 0;  // the light's unbiased contribution weight (about 1 / its probability)
+        bool walk = false;       // drawn from the tree itself: its cell not filled this frame
         if (level != 0)
         {
             ++g_levelDraws;
@@ -1343,8 +1565,9 @@ void LightCandidates(inout LightChoice choice, uint count, float3 position, floa
             uint slotPick = min((uint)(Random(seed) * kLightSlots), kLightSlots - 1);
             if (levelCell != markedCell)
             {
-                LightTree.Store(kTreeLevelUsed + levelCell * 4, Frame);
                 markedCell = levelCell;
+                if (LightTree.Load(kTreeLevelUsed + levelCell * 4) != Frame)
+                    LightTree.Store(kTreeLevelUsed + levelCell * 4, Frame);
             }
             if (LightTree.Load(kTreeLevelFilled + levelCell * 4) == Frame)
             {
@@ -1355,18 +1578,41 @@ void LightCandidates(inout LightChoice choice, uint count, float3 position, floa
             else
             {
                 ++g_levelWalks;
-                float probability;
-                if (TreeLight(position, N, 0, 0.01, seed, index, probability))
-                    choiceWeight = 1 / probability;
+                walk = true;
             }
         }
         else
         {
             float3 jitter = (float3(Random(seed), Random(seed), Random(seed)) - 0.5) * kLightCellSize;
-            uint cell = LightCell(Mode != 14 ? position + jitter : position);  // mode 14: P2p's grid
+            uint cell = LightCell(ViewMode() != 14 ? position + jitter : position);  // mode 14: P2p's grid
             uint2 slot = LightGrid[cell * kLightSlots + min((uint)(Random(seed) * kLightSlots), kLightSlots - 1)];
-            index = slot.x;
-            choiceWeight = asfloat(slot.y);
+            // The cell's marks (lights.hlsli kLightCellMarks): .x taken, .y filled; its slots hold this frame's lights
+            // where this frame filled it (emissive_lights.hlsl FineCellsPass: with the tree, the cells taken in the
+            // latest frames and those around them; without it, all of them), else the tree itself, as on the coarse
+            // levels.
+            uint2 marks = LightGrid[kLightCellMarks + cell];
+            if (cell != markedCell)
+            {
+                markedCell = cell;
+                if (marks.x != Frame)
+                    LightGrid[kLightCellMarks + cell].x = Frame;
+            }
+            if (marks.y == Frame)
+            {
+                index = slot.x;
+                choiceWeight = asfloat(slot.y);
+            }
+            else if (LightTreeOn != 0)
+            {
+                ++g_fineWalks;
+                walk = true;
+            }
+        }
+        if (walk)  // (one call for both levels: the tree walk inlined once)
+        {
+            float probability;
+            if (TreeLight(position, N, 0, 0.01, seed, index, probability))
+                choiceWeight = 1 / probability;
         }
         float u1 = Random(seed);
         float u2 = Random(seed);
@@ -1448,7 +1694,7 @@ float3 ShadeLight(LightTriangle light, float2 weights, float3 L, float distance,
 
 // The light the listed emissive triangles and lamps send to the surface a pixel sees (`surfacePoint` the
 // hit, `position` the shading point above it, `m` its material, V toward the eye): ShadeLight's diffuse light
-// (returned) and specular light, from kLightCandidates new candidates and the samples the previous lit frame
+// (returned) and specular light, from the quality level's new candidates and the samples the previous lit frame
 // kept at this point and at a neighbour (found again by their light's key).
 float3 SampledLight(uint2 pixel, float3 surfacePoint, float3 previousPoint, float3 position, MaterialSample m,
                     float3 geometricNormal, float3 V, float indirectAO, inout uint seed, out float3 specular,
@@ -1474,13 +1720,14 @@ float3 SampledLight(uint2 pixel, float3 surfacePoint, float3 previousPoint, floa
         LightReservoirs[writeAt] = 0;
         return 0;
     }
+    TraceLevel level = QualityLevel();
     LightChoice choice = NoLightChoice();
-    LightCandidates(choice, kLightCandidates, position, N, geometricNormal, seed);
+    LightCandidates(choice, level.lightCandidates, position, N, geometricNormal, seed);
     // The samples the previous lit frame kept near here and at a neighbour (their depth near this point's there);
     // none in mode 13 (emitters-reference: the new candidates alone).
     float2 previous;
     float previousDepth;
-    if (Mode != 13 && HistoryValid != 0 && PreviousPixel(previousPoint, previous, previousDepth))
+    if (ViewMode() != 13 && HistoryValid != 0 && PreviousPixel(previousPoint, previous, previousDepth))
     {
         // Permutation sampling: this frame's offset of the 4x4 tiles, the same for every pixel.
         uint permutation = Pcg(Frame ^ 0x2C1B3C6Du);
@@ -1504,7 +1751,7 @@ float3 SampledLight(uint2 pixel, float3 surfacePoint, float3 previousPoint, floa
             if (!(stored > 0 && abs(stored - previousDepth) < 0.05 * previousDepth))
                 continue;
             uint4 kept = LightReservoirs[ReservoirIndex(1 - (LightSet & 1), uint2(q))];
-            uint candidatesKept = min(kept.z >> 24, k == 0 ? kReservoirCap : kNeighbourCap);
+            uint candidatesKept = min(kept.z >> 24, k == 0 ? ReservoirCap(level) : NeighbourCap(level));
             float keptWeight = asfloat(kept.w);
             // Its candidates count even without a sample to reuse (an occluded one, a light no longer listed:
             // its target here is 0).
@@ -1536,7 +1783,7 @@ float3 SampledLight(uint2 pixel, float3 surfacePoint, float3 previousPoint, floa
     }
     info.fromReuse = choice.fromReuse;
     // Kept without a sample: the candidates it stands for.
-    uint4 empty = uint4(0, 0, min(choice.candidates, kReservoirCap) << 24, 0);
+    uint4 empty = uint4(0, 0, min(choice.candidates, ReservoirCap(level)) << 24, 0);
     if (choice.index == kNoLight)
     {
         LightReservoirs[writeAt] = empty;
@@ -1571,7 +1818,7 @@ float3 SampledLight(uint2 pixel, float3 surfacePoint, float3 previousPoint, floa
     }
     info.visible = true;
     uint2 packedWeights = uint2(round(saturate(choice.weights) * 4095));
-    uint packed = packedWeights.x | (packedWeights.y << 12) | (min(choice.candidates, kReservoirCap) << 24);
+    uint packed = packedWeights.x | (packedWeights.y << 12) | (min(choice.candidates, ReservoirCap(level)) << 24);
     if (boiling)
     {
         LightReservoirs[writeAt] = 0;
@@ -1590,11 +1837,12 @@ float3 SampledLight(uint2 pixel, float3 surfacePoint, float3 previousPoint, floa
     return ShadeLight(light, choice.weights, L, distance, position, m, V, indirectAO, W, specular);
 }
 
-// One bounce of the listed lights' light (lamps' and emitters'): at a bounce's hit inside the light grid,
-// kBounceCandidates new candidates from its cell, one shadow ray, ShadeLight's diffuse light (returned) and
-// specular light. `status`: 1 a sample was chosen, 2 it was visible.
-static const uint kBounceCandidates = 4;
-// The specular bounce samples a light at its hit where its weight (the integrated BRDF) is above this.
+// One bounce of the listed lights' light (lamps' and emitters'): at a bounce's hit inside the light grid, the
+// quality level's new candidates from its cell (TraceLevel.bounceCandidates, 4 at high), one shadow ray,
+// ShadeLight's diffuse light (returned) and specular light. `status`: 1 a sample was chosen, 2 it was visible.
+// The specular bounce samples a light at its hit where its weight (the integrated BRDF) is above this. Below
+// TraceLevel.roughGloss (0.3 at high: roughness 0.7) a dielectric's specular light comes from the diffuse bounce's
+// sample (main).
 static const float kSpecularLightWeight = 0.3;
 
 float3 BounceLight(float3 surfacePoint, float3 position, MaterialSample m, float3 geometricNormal, float3 V,
@@ -1605,7 +1853,7 @@ float3 BounceLight(float3 surfacePoint, float3 position, MaterialSample m, float
     if (!LightsActive() || !(LightTreeOn != 0 || InLightGrid(surfacePoint)))
         return 0;
     LightChoice choice = NoLightChoice();
-    LightCandidates(choice, kBounceCandidates, position, m.normal, geometricNormal, seed);
+    LightCandidates(choice, QualityLevel().bounceCandidates, position, m.normal, geometricNormal, seed);
     if (choice.index == kNoLight)
         return 0;
     status = 1;
@@ -1635,8 +1883,9 @@ static const float kEscapedDistance = 10000;
 // pixel's surface through one of them: main's openSelf), or kNoInstance.
 float3 IncomingLight(float3 origin, float3 direction, float pathLength, float coneSpread, float environmentFactor,
                      bool lightsSampled, bool sampleLights, uint openInstance, inout uint seed, inout uint lightStatus,
-                     out float hitDistance)
+                     out float hitDistance, out float3 listedEmission, bool skyAtHit = false)
 {
+    listedEmission = 0;  // the emission `lightsSampled` left out (the rough reflections' shortcut adds it back: main)
     RayDesc ray;
     ray.Origin = origin;
     ray.Direction = direction;
@@ -1649,36 +1898,205 @@ float3 IncomingLight(float3 origin, float3 direction, float pathLength, float co
     float t = query.CommittedRayT();
     hitDistance = t * length(direction);
     uint instanceIndex = query.CommittedInstanceIndex();
+    float4 instance = InstanceData[instanceIndex * 2];
+    float4 extra = InstanceData[instanceIndex * 2 + 1];
     Surface s = LoadSurface(Records[query.CommittedInstanceID() + query.CommittedGeometryIndex()],
                             query.CommittedPrimitiveIndex(), query.CommittedTriangleBarycentrics(),
                             (float3x3)query.CommittedObjectToWorld3x4(), direction, coneSpread * (pathLength + t));
     s.cameraDistance = pathLength + t;
     s.geometryIndex = query.CommittedGeometryIndex();
-    float4 instance = InstanceData[instanceIndex * 2];
-    float4 extra = InstanceData[instanceIndex * 2 + 1];
-    MaterialSample m = ShadeMaterial(s, instance, extra, kShadeAll);
-    m.normal = SeenSideNormal(m.normal, s.geometricNormal);
-    float3 position = origin + direction * t;
-    position += s.geometricNormal * (0.002 + 0.0005 * (pathLength + t));
-    float3 albedo = m.baseColor * (1 - m.metalness);
+    // Voxels as the light paths need them (ShadeVoxelLite), unless the A/B asks for the camera's materials.
+    MaterialSample m = ShadeMaterial(s, instance, extra,
+                                     kShadeAll | ((SkipRays & kFullVoxelBounces) != 0 ? 0 : kShadeLite));
+    if ((SkipRays & kSkipBounceMaterial) != 0)
+    {
+        m = (MaterialSample)0;
+        m.baseColor = 0.5;
+        m.normal = s.normal;
+        m.gloss = 0.3;
+        m.ao = 1;
+    }
+    float3 geometricNormal = s.geometricNormal;
     float emission = m.emissive * Game.Post.BloomEmissiveness * EmissiveIntensity;  // the light it casts here
-    if (emission > 0 &&
-        ((!query.CommittedTriangleFrontFace() && (s.record.Flags & 2) == 0) || GlowsOnly(s.record) ||
-         (lightsSampled && ListedLight(s.record, instance, extra, s.geometryIndex, query.CommittedPrimitiveIndex()))))
+    float3 albedo = m.baseColor * (1 - m.metalness);
+    if (emission > 0 && ((!query.CommittedTriangleFrontFace() && (s.record.Flags & 2) == 0) || GlowsOnly(s.record)))
         emission = 0;
+    if (emission > 0 && lightsSampled &&
+        ListedLight(s.record, instance, extra, s.geometryIndex, query.CommittedPrimitiveIndex()))
+    {
+        listedEmission = albedo * emission;
+        emission = 0;
+    }
+    m.normal = SeenSideNormal(m.normal, geometricNormal);
+    float3 position = origin + direction * t;
+    position += geometricNormal * (0.002 + 0.0005 * (pathLength + t));
+    if ((SkipRays & kSkipBounceLight) != 0)
+        return albedo * emission;
     float3 diffuse, specular;
     uint self = instanceIndex == openInstance ? instanceIndex : kNoInstance;
-    SunLight(position, s.geometricNormal, m, -direction, seed, diffuse, specular, self);
+    SunLight(position, geometricNormal, m, -direction, seed, diffuse, specular, self);
+    if (skyAtHit)
+    {
+        // The sky's light there through one cosine-distributed ray (a reflection the camera sees directly: without it
+        // its shaded parts would be black, where the game's probe has its ambient light).
+        float3 skyDirection = CosineDirection(m.normal, Random(seed), Random(seed));
+        if (dot(skyDirection, geometricNormal) > 0 && !Occluded(position, skyDirection, FarPlane, 0, self))
+            diffuse += EnvironmentRadiance(skyDirection) * Game.Light.ambientDiffuseFactor;
+    }
     if (sampleLights)
     {
         // The lamps' and emitters' light at the hit: their light's first bounce.
         float hitAO = saturate(1 - (1 - m.ao) * Game.Light.aoIndirectLight);
         float3 lightSpecular;
-        diffuse += BounceLight(origin + direction * t, position, m, s.geometricNormal, -direction, hitAO, seed,
+        diffuse += BounceLight(origin + direction * t, position, m, geometricNormal, -direction, hitAO, seed,
                                lightSpecular, lightStatus, self);
         specular += lightSpecular;
     }
     return albedo * (emission + diffuse) + specular;
+}
+
+// --- Glass reflections ----------------------------------------------------------------------------------------------
+//
+// Glass (kPartGlass parts, the game's GLASS technique; GlassTraced, the GlassReflections setting): the game draws it in
+// its transparent pass after the lighting, reflecting its camera-centred environment probe blurred by the glass's gloss
+// (Geometry/Materials/Glass/Pixel.hlsl). The camera's ray looks for the nearest glass in front of what it found, and
+// the reflection there is traced: a mirror's for clear glass (gloss 1), spread over the game's specular lobe for
+// frosted glass. It is averaged over a few frames where the glass was seen before (the shading's noise; frosted glass's
+// lobe); the patched glass shader (ShaderPatch.Glass) takes it in place of the probe's where it draws the same glass
+// (GlassOutput's depth), and keeps the probe elsewhere (a second pane behind the first).
+
+static const float kGlassMirrorGloss = 0.98;  // at least this glossy: a mirror's reflection
+// The frames a reflection averages (an exponential average): a mirror's and a rough pane's while their glass stays put
+// on the screen, and as it moves. ShaderPatch.Glass also averages it over the glass around each pixel.
+static const float kGlassMirrorFrames = 12;
+static const float kGlassFrostedFrames = 24;
+static const float kGlassMirrorMovingFrames = 3;
+static const float kGlassFrostedMovingFrames = 6;
+// The reflection's share in the game's glass shader below which the game's probe stays (ShaderPatch.Glass blends the
+// two over the next 0.04 of it, with the same weight: no seam where the trace stops). A cockpit's canopy seen from
+// inside reflects 5 % of the light: the trace would cost a full bounce over most of the screen for it.
+static const float kGlassMinWeight = 0.08;
+
+// The reflection's share in the game's glass shader (Geometry/Materials/Glass/Pixel.hlsl): (Schlick's term x Fresnel +
+// Reflectivity) / 2 at the cosine `nv` between its vertex normal (not turned toward the viewer) and the view.
+float GlassWeight(float nv, float reflectivity, float fresnel)
+{
+    float f = 1 - saturate(nv);
+    float f2 = f * f;
+    return (f * f2 * f2 * fresnel + reflectivity) * 0.5;
+}
+
+// A glass triangle's normal as LoadSurface gives it and the game's glass shader takes it: the interpolated vertex
+// normal (not turned toward the viewer), or without vertex attributes the geometric normal facing the ray. Alone, for
+// GlassWeight's test: most glass seen head-on (a canopy from inside) needs nothing more.
+float3 GlassNormal(GeometryRecord record, uint primitive, float2 barycentrics, float3x3 toWorld, float3 view)
+{
+    uint3 corners = LoadTriangle(record, primitive);
+    if (record.AttributeOffset != kNoAttributes)
+    {
+        ByteAddressBuffer page = Pages[NonUniformResourceIndex(record.Page)];
+        uint stride = AttributeStride(record);
+        float3 weights = float3(1 - barycentrics.x - barycentrics.y, barycentrics.x, barycentrics.y);
+        float3 normal = weights.x * DecodeNormal(page.Load(record.AttributeOffset + corners.x * stride)) +
+                        weights.y * DecodeNormal(page.Load(record.AttributeOffset + corners.y * stride)) +
+                        weights.z * DecodeNormal(page.Load(record.AttributeOffset + corners.z * stride));
+        float3 world = mul(toWorld, normal);
+        if (dot(world, world) > 0)
+            return normalize(world);
+    }
+    float3 p0 = LoadPosition(record, corners.x);
+    float3 n = cross(mul(toWorld, LoadPosition(record, corners.y) - p0), mul(toWorld, LoadPosition(record, corners.z) - p0));
+    n = dot(n, n) > 0 ? normalize(n) : -view;
+    return dot(n, view) > 0 ? -n : n;
+}
+
+// The glass in front of the camera's ray up to `tMax` (the surface it found), and its reflection: rgb the reflected light
+// as the game's glass shader takes its probe's sample (before its BRDF lookup), a the glass's view depth (0: none, or a
+// reflection too faint to trace: GlassWeight below kGlassMinWeight).
+float4 GlassReflection(float3 direction, float tMax, float coneSpread, float2 samplePosition, inout uint seed)
+{
+    RayDesc ray;
+    ray.Origin = 0;
+    ray.Direction = direction;
+    ray.TMin = NearPlane;
+    ray.TMax = tMax;
+    // Only instances with glass (kMaskGlass, scene.cpp InstanceMask), so that elsewhere the search costs next to nothing.
+    RayQuery<RAY_FLAG_CULL_OPAQUE> query;
+    query.TraceRayInline(Scene, RAY_FLAG_NONE, 0x04, ray);
+    while (query.Proceed())
+    {
+        if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
+            continue;
+        uint flags = Records[query.CandidateInstanceID() + query.CandidateGeometryIndex()].Flags;
+        if ((flags & kPartGlass) != 0 && (query.CandidateTriangleFrontFace() || (flags & kPartGlassTwoSided) != 0))
+            query.CommitNonOpaqueTriangleHit();
+    }
+    if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+        return 0;
+    float t = query.CommittedRayT();
+    GeometryRecord record = Records[query.CommittedInstanceID() + query.CommittedGeometryIndex()];
+    MaterialRecord material = Materials[record.Material];
+    float reflectivity = asfloat(material.Padding.y);  // scene.cpp UploadMaterials
+    float fresnel = asfloat(material.Padding.z);
+    if (!(reflectivity + fresnel > 0))
+        return 0;
+    float3 view = normalize(direction);
+    uint primitive = query.CommittedPrimitiveIndex();
+    float2 barycentrics = query.CommittedTriangleBarycentrics();
+    float3x3 toWorld = (float3x3)query.CommittedObjectToWorld3x4();
+    if (GlassWeight(dot(GlassNormal(record, primitive, barycentrics, toWorld, view), -view), reflectivity, fresnel) <
+        kGlassMinWeight)
+        return 0;
+    Surface s = LoadSurface(record, primitive, barycentrics, toWorld, direction, coneSpread * t);
+    // The game's glass reflects around its interpolated vertex normal (no normal map), its gloss the gloss texture's
+    // alpha plus GlossTextureAdd.
+    float3 N = SeenSideNormal(s.normal, s.geometricNormal);
+    float gloss = saturate(SampleTexture(material.Textures.y, s.uv, s.lodBase).a + asfloat(material.Padding.x));
+    float3 V = -view;
+    float3 R = reflect(view, N);
+    if (gloss < kGlassMirrorGloss)
+    {
+        float3 lobe = SpecularDirection(N, V, gloss, Random(seed), Random(seed));
+        R = dot(lobe, s.geometricNormal) > 0 ? lobe : R;
+    }
+    float distance = t * length(direction);
+    float3 position = direction * t + s.geometricNormal * (0.002 + 0.0005 * distance);
+    uint status = 0;
+    float hitDistance;
+    float3 listed;
+    // The game's glass takes its probe's light unscaled (no ambient factor); lamps and emitters light the reflected
+    // surface, the sky too (skyAtHit).
+    float3 reflected = IncomingLight(position, R, distance, coneSpread, 1.0, false, true, kNoInstance, seed, status,
+                                     hitDistance, listed, true);
+    // The glass's history: where it was in the previous frame's image (its object's motion), the same glass there.
+    float3 objectPoint = mul(query.CommittedWorldToObject3x4(), float4(direction * t, 1));
+    uint transform = query.CommittedInstanceIndex() * 3;
+    float3x4 previousTransform = float3x4(PreviousTransforms[transform], PreviousTransforms[transform + 1],
+                                          PreviousTransforms[transform + 2]);
+    float3 previousPoint = mul(previousTransform, float4(objectPoint, 1));
+    float4 previousClip = mul(float4(previousPoint, 1), PreviousViewProjectionAt0);
+    if (HistoryValid != 0 && HasPrevious != 0 && previousClip.w > 0)
+    {
+        float2 previous = float2(previousClip.x / previousClip.w * 0.5 + 0.5,
+                                 0.5 - previousClip.y / previousClip.w * 0.5) * float2(Width, Height);
+        int2 q = int2(floor(previous));
+        if (all(q >= 0) && q.x < (int)Width && q.y < (int)Height)
+        {
+            float4 kept = PreviousGlass[q];
+            float expected = previousClip.w;  // the view depth then
+            if (kept.a > 0 && abs(kept.a - expected) < 0.02 * expected + 0.01)
+            {
+                // A long average while the glass stays put on the screen, a short one as it moves (the reflection
+                // slides over it, and a long one would trail): from 2 pixels a frame on.
+                bool mirror = gloss >= kGlassMirrorGloss;
+                float moved = saturate(length(previous - samplePosition) / 2);
+                float frames = lerp(mirror ? kGlassMirrorFrames : kGlassFrostedFrames,
+                                    mirror ? kGlassMirrorMovingFrames : kGlassFrostedMovingFrames, moved);
+                reflected = lerp(kept.rgb, reflected, 1.0 / frames);
+            }
+        }
+    }
+    return float4(max(reflected, 0), t);
 }
 
 // --- Light history -------------------------------------------------------------------
@@ -1738,9 +2156,11 @@ bool ReprojectHistory(float3 previousPoint, out float4 diffuse, out float4 specu
     return true;
 }
 
-// One atomic per wave and counter.
+// One atomic per wave and counter (none in the lean variant).
 void Count(uint index, bool condition)
 {
+    if (!kStatistics)
+        return;
     uint n = WaveActiveCountBits(condition);
     if (WaveIsFirstLane() && n != 0)
         Stats.InterlockedAdd(index * 4, n);
@@ -1777,6 +2197,10 @@ void main(uint3 id : SV_DispatchThreadID)
     bool rasterEmissive = abs(rasterKind - 2.0 / 3) < 0.1;
     bool surface = rasterZ > 0 && !foliage;
     float error = hit && surface ? (rayZ - rasterZ) / rasterZ : 0;
+    // Grass the lit views light (GrassTraced) at the surface the G-buffer holds (GrassMaterial): the camera's ray
+    // passes through it to what lies beyond, so the pixel's light starts at the depth the game drew.
+    uint mode = ViewMode();
+    bool grassLit = foliage && GrassTraced != 0 && mode >= 7 && mode != 10;
 
     Surface s = (Surface)0;
     uint kind = 0xFF;
@@ -1824,10 +2248,14 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         RayDesc behind = ray;
         behind.TMax = rayZ * 0.9999;
-        RayQuery<RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH |
-                 RAY_FLAG_FORCE_OPAQUE> seen;
+        RayQuery<RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> seen;
         seen.TraceRayInline(Scene, RAY_FLAG_NONE, 0x02, behind);
-        seen.Proceed();
+        while (seen.Proceed())
+        {
+            // Every face solid (alpha masks aside, as before), but glass, which light passes.
+            if ((Records[seen.CandidateInstanceID() + seen.CandidateGeometryIndex()].Flags & kPartGlass) == 0)
+                seen.CommitNonOpaqueTriangleHit();
+        }
         if (seen.CommittedStatus() == COMMITTED_TRIANGLE_HIT && seen.CommittedInstanceIndex() == hitInstance &&
             !seen.CommittedTriangleFrontFace())
         {
@@ -1864,15 +2292,17 @@ void main(uint3 id : SV_DispatchThreadID)
     Count(12, kind == 2);
     Count(13, fine && front);
     Count(14, foliage);
+    Count(123, grassLit);  // of them, those the traced light lights
 
     // The pixel's motion (research/docs/space-engineers-rt-plan.md §6.1): through the hit's object motion where
     // the ray found the game's surface, else the camera's motion at the G-buffer's depth, for the sky its
     // direction alone (at infinity); zero without a previous frame. With full coverage the traced surface is
     // what the pixel shows: its motion wherever the ray hit, the sky's where it missed; the jittered sample's
-    // own position is the one that moved.
-    bool tracedSurface = hit && (FullCoverage != 0 || fine || close);
+    // own position is the one that moved. Lit grass moves with the camera at the G-buffer's depth (as the terrain it
+    // stands on; the wind aside).
+    bool tracedSurface = hit && !grassLit && (FullCoverage != 0 || fine || close);
     float4 previousClip = tracedSurface ? mul(float4(previousPoint, 1), PreviousViewProjectionAt0)
-                        : rasterZ > 0 && FullCoverage == 0
+                        : rasterZ > 0 && (FullCoverage == 0 || grassLit)
                             ? mul(float4(direction * rasterZ + CameraDelta, 1), PreviousViewProjectionAt0)
                             : mul(float4(direction, 0), PreviousViewProjectionAt0);
     float2 motion = 0;
@@ -1886,12 +2316,12 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 color = float3(0.02, 0.02, 0.05);
     float alpha = Strength;
     float upscaleZ = 0;  // the view depth UpscaleDepth takes (0: the sky)
-    if (Mode == 0)
+    if (mode == 0)
     {
         if (hit)
             color = HashColor(recordIndex) * shade;
     }
-    else if (Mode == 1)
+    else if (mode == 1)
     {
         if (foliage)
             color = float3(0.05, 0.3, 0.05);
@@ -1906,12 +2336,12 @@ void main(uint3 id : SV_DispatchThreadID)
         else if (extra)
             color = float3(0, 0.8, 1);
     }
-    else if (Mode == 2)
+    else if (mode == 2)
     {
         if (hit)
             color = (front ? float3(0.2, 0.9, 0.2) : float3(0.9, 0.2, 0.2)) * shade;
     }
-    else if (Mode == 3)
+    else if (mode == 3)
     {
         if (hit)
         {
@@ -1957,7 +2387,7 @@ void main(uint3 id : SV_DispatchThreadID)
             }
         }
     }
-    else if (Mode == 10)
+    else if (mode == 10)
     {
         // Motion: grey at rest, red/cyan along x and green/magenta along y, full at 16 pixels per frame.
         float2 m = clamp(motion / 16, -1, 1);
@@ -1968,7 +2398,7 @@ void main(uint3 id : SV_DispatchThreadID)
         uint probe = ProbeAt(id.xy);
         // The material as the game's G-buffer pass computes it, and without each
         // of its adjustments (material compare and probes only).
-        bool variants = Mode == 5 || probe != kNoProbe;
+        bool variants = mode == 5 || probe != kNoProbe;
         MaterialSample material = (MaterialSample)0;
         MaterialSample noOffset = (MaterialSample)0;
         MaterialSample vertexFrame = (MaterialSample)0;
@@ -2033,7 +2463,7 @@ void main(uint3 id : SV_DispatchThreadID)
             eNoOffset = CompareMaterial(noOffset, rasterBase, rasterNormal, rasterNormalRoughness.z);
             eVertexFrame = CompareMaterial(vertexFrame, rasterBase, rasterNormal, rasterNormalRoughness.z);
         }
-        if (Mode == 5)
+        if (mode == 5)
         {
             MaterialError eRaw = CompareMaterial(raw, rasterBase, rasterNormal, rasterNormalRoughness.z);
             // 24-41: deformed cube blocks with and without the pattern offset and
@@ -2108,12 +2538,12 @@ void main(uint3 id : SV_DispatchThreadID)
                                           asuint(rayZ), asuint(rasterZ), (record.Flags & 0xFF) | (s.record.Flags << 8)));
             RecordProbeCandidates(ray, coneSpread, base);
         }
-        if (Mode == 4)
+        if (mode == 4)
         {
             if (hit)
                 color = material.baseColor;
         }
-        else if (Mode == 6)
+        else if (mode == 6)
         {
             if (hit)
             {
@@ -2128,15 +2558,15 @@ void main(uint3 id : SV_DispatchThreadID)
                 color = path * shade;
             }
         }
-        else if (Mode >= 7)  // 7-9, 11-14
+        else if (mode >= 7)  // 7-9, 11-14
         {
             // Traced light where the ray found the game's surface (depth within 1 %); elsewhere, also on
             // what the mirror lacks, the game's own light stays. Full coverage: every hit is lit (also where
             // the game drew sky: Ray Reconstruction sees the edge a jittered ray found) and every surface
             // pixel the game drew is composited, the environment where the ray missed (beyond an edge).
-            bool litPixel = FullCoverage != 0 ? hit && !foliage : fine || close;
+            bool litPixel = grassLit || (FullCoverage != 0 ? hit && !foliage : fine || close);
             bool background = FullCoverage != 0 && surface && !hit;
-            alpha = (FullCoverage != 0 ? surface : litPixel) ? 1 : 0;
+            alpha = (FullCoverage != 0 ? surface || grassLit : litPixel) ? 1 : 0;
             float4 diffuseHistory = 0;  // zero: no history here for the next frame
             float4 specularHistory = 0;
             float reusedFrames = 0;
@@ -2150,27 +2580,60 @@ void main(uint3 id : SV_DispatchThreadID)
             float noiseHistory = 0;
             uint specularStatus = 0;  // the specular bounce's light sample at its hit
             float specularHitDistance = kEscapedDistance;  // its length (Ray Reconstruction's guide)
+            bool roughSpecular = false;  // statistic 124: the specular light from the diffuse bounce's sample
             if (litPixel)
             {
+                // The grass over the point (GrassLayer): a grass pixel's blade lies above the terrain the camera's ray
+                // met behind it, a terrain pixel at the grass's bottom.
+                GrassLayer grass = (GrassLayer)0;
+                if (GrassShade != 0 && (SkipRays & kSkipGrassLayer) == 0 && hit && kind == 2)
+                {
+                    float height = grassLit ? (rayZ - rasterZ) * -dot(direction, s.geometricNormal) : 0;
+                    grass = GrassLayerAt(s, blockData.z, (grassLit ? rasterZ : rayZ) * length(direction), height);
+                }
+                // The surface's view depth: the hit's, or for grass the G-buffer's (its blade, at rest there).
+                float surfaceZ = rayZ;
+                if (grassLit)
+                {
+                    material = GrassMaterial(gbuffer);
+                    s.geometricNormal = dot(material.normal, view) > 0 ? -material.normal : material.normal;
+                    surfaceZ = rasterZ;
+                    previousPoint = direction * rasterZ + CameraDelta;
+                    openSelf = kNoInstance;
+                }
                 material.normal = SeenSideNormal(material.normal, s.geometricNormal);
                 uint seed = Pcg(id.x + Pcg(id.y + Pcg(Frame)));
-                float distance = rayZ * length(direction);
-                float3 position = direction * rayZ + s.geometricNormal * (0.002 + 0.0005 * distance);
+                float distance = surfaceZ * length(direction);
+                float3 position = direction * surfaceZ + s.geometricNormal * (0.002 + 0.0005 * distance);
                 float3 V = -view;
                 float3 albedo = material.baseColor * (1 - material.metalness);
                 float3 f0 = lerp(0.04, material.baseColor, material.metalness);
                 float indirectAO = saturate(1 - (1 - material.ao) * Game.Light.aoIndirectLight);
-                bool everything = Mode != 9 && Mode != 13 && Mode != 14;  // 9, 13, 14: the emitters' light alone
+                bool everything = mode != 9 && mode != 13 && mode != 14;  // 9, 13, 14: the emitters' light alone
                 float3 diffuseLight = 0;
                 float3 specularLight = 0;
                 if (everything)
-                    SunLight(position, s.geometricNormal, material, V, seed, diffuseLight, specularLight, openSelf);
+                {
+                    SunLight(position, s.geometricNormal, material, V, seed, diffuseLight, specularLight, openSelf,
+                             (SkipRays & kSkipSunShadow) == 0);
+                    float sunShare = GrassTransmittance(grass, -Game.Light.directionalLightVec);
+                    diffuseLight *= sunShare;
+                    specularLight *= sunShare;
+                }
                 // Emissive surfaces and lamps: next-event estimation (the diffuse bounce below leaves the
                 // listed emitters' light out; the game's lamp passes skip these pixels).
-                float3 sampledSpecular;
-                float3 sampledDiffuse = SampledLight(id.xy, direction * rayZ, previousPoint, position, material,
-                                                     s.geometricNormal, V, indirectAO, seed, sampledSpecular,
-                                                     lightInfo, openSelf);
+                float3 sampledSpecular = 0;
+                float3 sampledDiffuse = 0;
+                if ((SkipRays & kSkipLightSample) == 0)
+                    sampledDiffuse = SampledLight(id.xy, direction * surfaceZ, previousPoint, position, material,
+                                                  s.geometricNormal, V, indirectAO, seed, sampledSpecular, lightInfo,
+                                                  openSelf);
+                else
+                    LightReservoirs[ReservoirIndex(LightSet & 1, id.xy)] = 0;
+                // Lamps light grass mostly from above: their share through the layer straight up.
+                float lampShare = GrassTransmittance(grass, grass.up);
+                sampledDiffuse *= lampShare;
+                sampledSpecular *= lampShare;
                 diffuseLight += sampledDiffuse;
                 float sampledLuminance = Luminance(sampledDiffuse);
                 sampledLimit = sampledLuminance > 64;
@@ -2180,14 +2643,31 @@ void main(uint3 id : SV_DispatchThreadID)
                 {
                     // Diffuse: one cosine-distributed bounce (Lambert: the albedo, multiplied in below, times
                     // what arrives).
+                    TraceLevel level = QualityLevel();
                     float3 diffuseDirection = CosineDirection(material.normal, Random(seed), Random(seed));
                     // (Listed emitters' light came through SampledLight where the point lies in the light grid.)
-                    float diffuseHitDistance;
+                    float diffuseHitDistance = kEscapedDistance;
                     float3 bounce = 0;
-                    if (dot(diffuseDirection, s.geometricNormal) > 0)
-                        bounce = indirectAO * IncomingLight(position, diffuseDirection, distance, coneSpread * 8,
-                                                            Game.Light.ambientDiffuseFactor, lightInfo.inGrid, true,
-                                                            openSelf, seed, bounceStatus, diffuseHitDistance);
+                    float3 diffuseIncoming = 0;  // what the diffuse bounce brought, before the AO
+                    float3 diffuseListed = 0;    // the listed emitters' emission it left out (SampledLight's)
+                    bool diffuseUp = dot(diffuseDirection, s.geometricNormal) > 0 &&
+                                     (SkipRays & kSkipDiffuseBounce) == 0;
+                    // The low quality level traces the bounce on a random share of the lit pixels
+                    // (TraceLevel.diffuseShare) and weighs what it brings by the inverse share: the same light
+                    // on average (the rough reflections it stands for below are weighed alike).
+                    bool diffuseKept = level.diffuseShare >= 1 || Random(seed) < level.diffuseShare;
+                    float diffuseWeight = 1 / level.diffuseShare;
+                    bool diffuseTraced = diffuseUp && diffuseKept;
+                    if (diffuseTraced)
+                    {
+                        diffuseIncoming = IncomingLight(position, diffuseDirection, distance, coneSpread * 8,
+                                                        Game.Light.ambientDiffuseFactor, lightInfo.inGrid, true,
+                                                        openSelf, seed, bounceStatus, diffuseHitDistance,
+                                                        diffuseListed);
+                        diffuseIncoming *= GrassTransmittance(grass, diffuseDirection);
+                        diffuseListed *= GrassTransmittance(grass, diffuseDirection);
+                        bounce = indirectAO * diffuseIncoming * diffuseWeight;
+                    }
                     diffuseLight += bounce;
                     float bounceLuminance = Luminance(bounce);
                     float waveBounce = WaveActiveSum(bounceLuminance);
@@ -2202,18 +2682,49 @@ void main(uint3 id : SV_DispatchThreadID)
                     // specular weight above kSpecularLightWeight), so that lamp-lit surfaces reflect lit. (At 0.1,
                     // glossy dielectrics at grazing angles too: 13 % of RedShip's lit pixels, +0.5 ms.)
                     float3 specularWeight = EnvironmentBrdf(f0, 1 - material.gloss, saturate(dot(material.normal, V)));
-                    if (dot(specularDirection, s.geometricNormal) > 0)
-                        specularLight += specularWeight * indirectAO *
-                                         IncomingLight(position, specularDirection, distance, coneSpread,
-                                                       Game.Light.ambientSpecularFactor, false,
-                                                       Luminance(specularWeight) > kSpecularLightWeight, openSelf,
-                                                       seed, specularStatus, specularHitDistance);
+                    // A rough dielectric (below the level's gloss, TraceLevel.roughGloss: 0.3 at high): its lobe
+                    // is about as wide as the diffuse one and its reflection a few percent of its light, so the
+                    // diffuse bounce's sample stands for it (the sky in the reflection's direction where that
+                    // sample escaped) instead of a ray of its own: terrain, grass, rough paint; at the lower levels
+                    // glossier dielectrics too. The A/B (kFullSpecularBounces) traces it as before. Where the low
+                    // level left the diffuse bounce out, its reflection is left out with it (the kept pixels'
+                    // stands for it, weighed alike).
+                    bool roughDielectric = material.gloss < level.roughGloss && material.metalness < 0.5 &&
+                                           (SkipRays & kFullSpecularBounces) == 0;
+                    bool roughShortcut = roughDielectric && diffuseTraced;
+                    bool roughLeftOut = roughDielectric && diffuseUp && !diffuseKept;
+                    roughSpecular = roughShortcut;
+                    if (dot(specularDirection, s.geometricNormal) > 0 && (SkipRays & kSkipSpecularBounce) == 0 &&
+                        !roughLeftOut)
+                    {
+                        if (roughShortcut)
+                        {
+                            bool escaped = diffuseHitDistance >= kEscapedDistance;
+                            // A specular ray sees the listed emitters' emission too (SampledLight's specular only
+                            // covers the light it sampled).
+                            float3 reflected = escaped ? EnvironmentRadiance(specularDirection) *
+                                                             Game.Light.ambientSpecularFactor *
+                                                             GrassTransmittance(grass, specularDirection)
+                                                       : diffuseIncoming + diffuseListed;
+                            specularLight += specularWeight * indirectAO * reflected * diffuseWeight;
+                            specularHitDistance = diffuseHitDistance;
+                        }
+                        else
+                        {
+                            float3 unusedListed;
+                            specularLight += specularWeight * indirectAO * GrassTransmittance(grass, specularDirection) *
+                                             IncomingLight(position, specularDirection, distance, coneSpread,
+                                                           Game.Light.ambientSpecularFactor, false,
+                                                           Luminance(specularWeight) > kSpecularLightWeight, openSelf,
+                                                           seed, specularStatus, specularHitDistance, unusedListed);
+                        }
+                    }
                 }
                 // This frame's sample joins the history of the point it sees; glossy reflections, which move
                 // with the camera unlike the surface, keep a shorter one. Mode 11 hands this frame's light,
                 // before the accumulation, to Ray Reconstruction (which accumulates itself).
-                upscaleZ = FullCoverage != 0 ? rayZ : rasterZ;
-                if (Mode == 11)
+                upscaleZ = FullCoverage != 0 ? surfaceZ : rasterZ;
+                if (mode == 11)
                 {
                     float emissionLight = material.emissive * Game.Post.BloomEmissiveness;
                     // Alpha: whether its output is composed here (denoise.hlsl ComposeRayReconstruction).
@@ -2222,7 +2733,7 @@ void main(uint3 id : SV_DispatchThreadID)
                     RrSpecularAlbedo[id.xy] = float4(EnvironmentBrdf(f0, 1 - material.gloss,
                                                                      saturate(dot(material.normal, V))), 1);
                     RrNormalRoughness[id.xy] = float4(material.normal, 1 - material.gloss);
-                    RrDepth[id.xy] = FullCoverage != 0 ? rayZ : rasterZ;
+                    RrDepth[id.xy] = FullCoverage != 0 ? surfaceZ : rasterZ;
                     RrSpecularHitDistance[id.xy] = specularHitDistance;
                 }
                 float luminance = Luminance(diffuseLight);
@@ -2231,14 +2742,14 @@ void main(uint3 id : SV_DispatchThreadID)
                 float4 previousDiffuse, previousSpecular;
                 // Statistics 74-76: pixels on objects that moved since then, their history found, and found by
                 // the camera's motion alone (the reprojection before objects carried their own motion).
-                bool moving = length(previousPoint - (direction * rayZ + CameraDelta)) > 0.001;
+                bool moving = length(previousPoint - (direction * surfaceZ + CameraDelta)) > 0.001;
                 bool reprojected = ReprojectHistory(previousPoint, previousDiffuse, previousSpecular);
                 Count(74, moving);
                 Count(75, moving && reprojected);
                 if (moving)
                 {
                     float4 unused0, unused1;
-                    Count(76, ReprojectHistory(direction * rayZ + CameraDelta, unused0, unused1));
+                    Count(76, ReprojectHistory(direction * surfaceZ + CameraDelta, unused0, unused1));
                 }
                 if (reprojected)
                 {
@@ -2259,18 +2770,19 @@ void main(uint3 id : SV_DispatchThreadID)
                 // 15, 63: this pixel's shadow rays that took the open-face pass (scene_common.hlsli Occluded); lit
                 // pixels seen through a face of their own object (openSelf; one atomic per wave).
                 uint2 openWave = WaveActiveSum(uint2(g_openFacePasses, openSelf != kNoInstance ? 1u : 0u));
-                if (WaveIsFirstLane() && (openWave.x | openWave.y) != 0)
+                if (kStatistics && WaveIsFirstLane() && (openWave.x | openWave.y) != 0)
                 {
                     Stats.InterlockedAdd(15 * 4, openWave.x);
                     Stats.InterlockedAdd(63 * 4, openWave.y);
                 }
                 // 120, 121: this pixel's candidates from the grid's coarse levels, of them those drawn from the
-                // light tree itself (their cell not filled this frame).
-                uint2 levelWave = WaveActiveSum(uint2(g_levelDraws, g_levelWalks));
-                if (WaveIsFirstLane() && levelWave.x != 0)
+                // light tree itself (their cell not filled this frame); 127: those of the fine level drawn so.
+                uint3 levelWave = WaveActiveSum(uint3(g_levelDraws, g_levelWalks, g_fineWalks));
+                if (kStatistics && WaveIsFirstLane() && (levelWave.x | levelWave.z) != 0)
                 {
                     Stats.InterlockedAdd(120 * 4, levelWave.x);
                     Stats.InterlockedAdd(121 * 4, levelWave.y);
+                    Stats.InterlockedAdd(127 * 4, levelWave.z);
                 }
             }
             else
@@ -2282,7 +2794,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 if (background)
                     color = environment;
                 upscaleZ = hit ? (rasterZ > 0 ? rasterZ : rayZ) : 0;
-                if (Mode == 11)
+                if (mode == 11)
                 {
                     // The sky as the DLSS-RR Integration Guide wants it (3.4): mid-grey diffuse albedo, no
                     // specular albedo, normal or roughness, the farthest hit distance; its colour as the ray saw
@@ -2297,6 +2809,16 @@ void main(uint3 id : SV_DispatchThreadID)
             }
             HistoryDiffuse[id.xy] = diffuseHistory;
             HistorySpecular[id.xy] = specularHistory;
+            // Glass in front of what the pixel shows, its reflection for the game's glass shader (GlassReflection).
+            float4 glass = 0;
+            if (GlassTraced != 0)
+            {
+                uint glassSeed = Pcg(id.x ^ Pcg(id.y ^ Pcg(Frame ^ 0x6A09E667u)));
+                glass = GlassReflection(direction, hit ? rayZ : FarPlane, coneSpread, id.xy + 0.5 + Jitter, glassSeed);
+            }
+            GlassHistory[id.xy] = glass;
+            GlassOutput[id.xy] = glass;
+            Count(125, glass.a > 0);
             // 27-29 (emissive_lights.hlsl has 24-26, 31): lit pixels with a light sample, with an unshadowed
             // one, inside the light grid. 32-39 (kLightDiagnostics): occluded samples by where the nearest
             // occluder stops the ray (< 50 %, 50-95 %, >= 95 % of the way), those free with back faces culled;
@@ -2328,7 +2850,7 @@ void main(uint3 id : SV_DispatchThreadID)
             // lit pixels, its luminance x 16 (dithered; at most 64, 84: the pixels beyond), linear: estimators of
             // it compared (emitters against emitters-reference), the exposure of the game's frame aside.
             uint sampledWave = WaveActiveSum(sampledSum);
-            if (WaveIsFirstLane() && sampledWave != 0)
+            if (kStatistics && WaveIsFirstLane() && sampledWave != 0)
                 Stats.InterlockedAdd(83 * 4, sampledWave);
             Count(84, sampledLimit);
             // 90-93: this frame's diffuse light against the history it joins (a still camera: the average of the
@@ -2342,7 +2864,7 @@ void main(uint3 id : SV_DispatchThreadID)
             uint noiseSum = WaveActiveSum((uint)(abs(noiseClamped) * 256 + dither));
             float waveNoise = WaveActiveSum(noiseClamped);
             uint historySum = WaveActiveSum(noiseValid ? (uint)(min(noiseHistory, 64) * 16 + dither) : 0u);
-            if (WaveIsFirstLane() && noisePixels != 0)
+            if (kStatistics && WaveIsFirstLane() && noisePixels != 0)
             {
                 Stats.InterlockedAdd(90 * 4, noiseSum);
                 Stats.InterlockedAdd(91 * 4, (uint)(abs(waveNoise) * 256 + dither));
@@ -2359,8 +2881,9 @@ void main(uint3 id : SV_DispatchThreadID)
             Count(80, specularStatus == 2);
             Count(60, litPixel);
             Count(61, reusedFrames > 0);
+            Count(124, roughSpecular);
             uint lengthSum = WaveActiveSum((uint)reusedFrames);
-            if (WaveIsFirstLane() && lengthSum != 0)
+            if (kStatistics && WaveIsFirstLane() && lengthSum != 0)
                 Stats.InterlockedAdd(62 * 4, lengthSum);
         }
         else if (compared)
@@ -2385,6 +2908,6 @@ void main(uint3 id : SV_DispatchThreadID)
     // of what the pixel shows (rt_core.cpp RecordFrame).
     if ((UpscaleInputs & 1) != 0)
         RrColor[id.xy] = float4(color, alpha);
-    if (UpscaleInputs != 0 || Mode == 11)
+    if (UpscaleInputs != 0 || mode == 11)
         UpscaleDepth[id.xy] = upscaleZ > 0 ? saturate(ProjM43 / upscaleZ - ProjM33) : 0;
 }

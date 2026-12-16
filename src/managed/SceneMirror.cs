@@ -113,6 +113,10 @@ namespace SpaceEngineers.RTHWAccel
         private static Func<object, int> s_partTechnique;
         private static Func<object, bool> s_partDoubleSided;  // RasterizerState is the no-cull state
         private static Func<object, object[]> s_partTextures; // Material.Binding.Srvs: ColorMetal, NormalGloss, Extensions, Alphamask
+        // A LOD's glass (its transparent parts, drawn by GeometryStage2's MyTransparentRenderPass) and a transparent
+        // part's material (MyRenderMaterial.Material, the game's MyTransparentMaterial).
+        private static Func<object, IList> s_lodTransparentParts;   // List<MyPreprocessedPart>
+        private static Func<object, object> s_partTransparentMaterial;
         // The color multiplier and emissivity the game sets per object and material name
         // (MyRenderProxy.UpdateColorEmissivity: status lights, screens, lights switched off): a part's
         // offset within its LOD (PartState.MaterialOffset; -1: the defaults), the LOD's offsets into the model's
@@ -167,6 +171,7 @@ namespace SpaceEngineers.RTHWAccel
             public int MaterialProxy; // DrawSubmesh.MaterialId.Index: the bound textures, skins included
             public Vector3 ColorMul;  // CommonObjectData: the object's color multiplier and emissivity for the
             public float Emissive;    // part (UpdateColorEmissivity; 1 by default)
+            public VRage.Utils.MyStringId MaterialName;  // Material.Info.Name: a glass part's transparent material
         }
         internal delegate void ProxyReader(object proxy, ref ProxyState state);
         // What decides a renderable's materials, read every frame.
@@ -217,6 +222,20 @@ namespace SpaceEngineers.RTHWAccel
         private static Func<object> s_randomTexture;            // MyGeneratedTextureManager.RandomTex
         private static Func<object, Vector3> s_proxyVoxelOffset;  // VoxelCommonObjectData.VoxelOffset
         private static Func<object, Vector3> s_proxyVoxelScale;
+        // The voxel materials' grass (MyVoxelMaterials.Table[i].Foliage, a Boxed<MaterialFoliage>; null: none) and the
+        // GrassDensityFactor setting: primary_view.hlsl GrassLayer.
+        private static Func<int, object> s_voxelFoliage;
+        private static Func<object, int> s_foliageKind;    // MyFoliageType: 0 grass, 1 rocks (pebbles)
+        private static Func<object, float> s_foliageDensity;
+        private static Func<object, Vector2> s_foliageScale;
+        private static Func<float> s_grassDensityFactor;
+        // The game's Texture quality and Voxel texture quality (MyRender11.Settings.User, as MyTextureQuality: 0 low,
+        // 1 medium, 2 high), which the traced textures follow (SendTextureQuality) unless the TextureQuality setting
+        // sets theirs (TextureQualityOverride).
+        private static Func<int> s_textureQuality;
+        private static Func<int> s_voxelTextureQuality;
+        private static int s_sentTextureQuality = -1;
+        private static int s_sentVoxelTextureQuality = -1;
         // MyManagers.EnvironmentProbe: the cubemaps the game's ambient light samples.
         private static Func<object> s_environmentProbe;
         private static Func<object, object> s_probeFar;    // FarCubemapFinal
@@ -241,6 +260,9 @@ namespace SpaceEngineers.RTHWAccel
             public int[] PartSlots;
             public int PartCount;
             public bool AnyPartSlots;
+            // Models: glass parts registered after the G-buffer's (the LOD's transparent parts, ModelMesh), their
+            // materials last in Materials; they take the defaults' slot and every skin keeps them.
+            public int GlassParts;
             public bool[] Hideable;                    // old-pipeline meshes: parts registered non-opaque (hideable)
             public bool Stale;                         // a part was hidden that is not: register anew
             public Dictionary<string, uint> Variants;  // other materials of the parts -> variant handle (0: refused)
@@ -454,6 +476,8 @@ namespace SpaceEngineers.RTHWAccel
             s_partDoubleSided = Expression.Lambda<Func<object, bool>>(Expression.ReferenceEqual(
                 Compiled.Member(Expression.Convert(boxedPart, part), "RasterizerState"), noCull), boxedPart).Compile();
             s_partTextures = Compiled.Getter<object[]>(part, "Material.Binding.Srvs");
+            s_lodTransparentParts = Compiled.Getter<IList>(lod, "m_preprocessedParts.TransparentParts");
+            s_partTransparentMaterial = Compiled.Getter<object>(part, "Material.Material");
             {
                 // (parts, i, ref state) => { var p = ((List<MyPreprocessedPart>)parts)[i]; state.Technique = ...; }
                 ParameterExpression parts = Expression.Parameter(typeof(object), "parts");
@@ -537,6 +561,7 @@ namespace SpaceEngineers.RTHWAccel
                 set(nameof(ProxyState.BaseVertex), Compiled.Path(p, "DrawSubmesh.BaseVertex")),
                 set(nameof(ProxyState.DoubleSided), Expression.ReferenceEqual(Compiled.Member(p, "GbufferRasterizerState"), noCull)),
                 set(nameof(ProxyState.MaterialProxy), Compiled.Path(p, "DrawSubmesh.MaterialId.Index")),
+                set(nameof(ProxyState.MaterialName), Compiled.Path(p, "Material.Info.Name")),
                 set(nameof(ProxyState.ColorMul), Compiled.Path(p, "CommonObjectData.ColorMul")),
                 set(nameof(ProxyState.Emissive), Compiled.Path(p, "CommonObjectData.Emissive")),
             });
@@ -596,6 +621,21 @@ namespace SpaceEngineers.RTHWAccel
                 GameReflection.Type(render11, "VRage.Render11.Resources.IResource"), "Resource");
             s_proxyVoxelOffset = Compiled.Getter<Vector3>(proxy, "VoxelCommonObjectData.VoxelOffset");
             s_proxyVoxelScale = Compiled.Getter<Vector3>(proxy, "VoxelCommonObjectData.VoxelScale");
+
+            // The grass the game grows on voxel materials (MaterialFoliage; MyFoliageGeneratingPass takes its density
+            // times the GrassDensityFactor setting).
+            Type voxelMaterial = GameReflection.Type(render11, "VRageRender.MyVoxelMaterial");
+            Type boxedFoliage = GameReflection.Field(voxelMaterial, "Foliage").FieldType;
+            s_voxelFoliage = Indexed<object>(voxelTable, "Foliage", null);
+            s_foliageKind = Compiled.Getter<int>(boxedFoliage, "BoxedValue.Type");
+            s_foliageDensity = Compiled.Getter<float>(boxedFoliage, "BoxedValue.Density");
+            s_foliageScale = Compiled.Getter<Vector2>(boxedFoliage, "BoxedValue.Data.Scale");
+            s_grassDensityFactor = Compiled.StaticGetter<float>(GameReflection.Type(render11, "VRageRender.MyRender11"),
+                                                                "Settings.User.GrassDensityFactor");
+            s_textureQuality = Compiled.StaticGetter<int>(GameReflection.Type(render11, "VRageRender.MyRender11"),
+                                                          "Settings.User.TextureQuality");
+            s_voxelTextureQuality = Compiled.StaticGetter<int>(GameReflection.Type(render11, "VRageRender.MyRender11"),
+                                                               "Settings.User.VoxelTextureQuality");
             s_readPartKey = Reader<PartKeyReader>(proxy, typeof(PartKeyState), (p, set) => new[]
             {
                 set(nameof(PartKeyState.Mesh), Compiled.Path(p, "Mesh.Index")),
@@ -769,6 +809,7 @@ namespace SpaceEngineers.RTHWAccel
             long start = Stopwatch.GetTimestamp();
             ++s_frame;
             s_frameClock.Tick();
+            SendTextureQuality();
             s_lastSkinned = null;
             s_instanceCount = 0;
             s_bucketCount = 0;
@@ -989,7 +1030,13 @@ namespace SpaceEngineers.RTHWAccel
                 entry.PartSlots[registered++] = slot;
                 any |= slot >= 0;
             }
-            entry.PartCount = registered;
+            // The glass parts registered after them: the defaults.
+            int total = registered + entry.GlassParts;
+            if (entry.PartSlots.Length < total)
+                Array.Resize(ref entry.PartSlots, total);
+            for (int i = registered; i < total; i++)
+                entry.PartSlots[i] = -1;
+            entry.PartCount = total;
             entry.AnyPartSlots = any;
         }
 
@@ -1305,6 +1352,36 @@ namespace SpaceEngineers.RTHWAccel
             return true;
         }
 
+        // The TextureQuality setting's quality for the traced textures ([RayTracing] TextureQuality, as
+        // MyTextureQuality; Plugin.Start), or -1 (game): they follow the game's texture qualities, sent again from the
+        // next frame on when the override ends.
+        internal static int TextureQualityOverride
+        {
+            get => s_textureQualityOverride;
+            set
+            {
+                s_textureQualityOverride = value;
+                s_sentTextureQuality = -1;
+                s_sentVoxelTextureQuality = -1;
+            }
+        }
+        private static volatile int s_textureQualityOverride = -1;
+
+        // The game's texture qualities to the native core when they change (from the first frame on, before the first
+        // textures are uploaded), unless the TextureQuality setting sets the traced textures' own.
+        private static void SendTextureQuality()
+        {
+            if (s_textureQualityOverride >= 0)
+                return;
+            int models = s_textureQuality(), voxels = s_voxelTextureQuality();
+            if (models == s_sentTextureQuality && voxels == s_sentVoxelTextureQuality)
+                return;
+            s_sentTextureQuality = models;
+            s_sentVoxelTextureQuality = voxels;
+            NativeApi.RtSetOption(RtOption.TextureQuality, models);
+            NativeApi.RtSetOption(RtOption.VoxelTextureQuality, voxels);
+        }
+
         // The game's environment probe cubemaps to the native core when they change.
         private static void SendEnvironment()
         {
@@ -1336,10 +1413,11 @@ namespace SpaceEngineers.RTHWAccel
             if (s_voxelSignature != 0 && s_frame % ReportFrames != 0)
                 return;
             int count = Math.Min(s_voxelTableLength(), 128);
+            const int pathsPerMaterial = 18;
             if (s_voxelTable.Length != count)
             {
                 s_voxelTable = new RtVoxelMaterial[count];
-                s_voxelTablePaths = new string[count * 18];
+                s_voxelTablePaths = new string[count * pathsPerMaterial];
             }
             long signature = count + 1;
             for (int i = 0; i < count; i++)
@@ -1362,12 +1440,28 @@ namespace SpaceEngineers.RTHWAccel
                     {
                         string file = files != null && distance < files.Length ? files[distance] : null;
                         string path = string.IsNullOrEmpty(file) ? null : s_textureFullPath(file);
-                        s_voxelTablePaths[i * 18 + (set / 2) * 6 + distance * 2 + set % 2] = path;
+                        s_voxelTablePaths[i * pathsPerMaterial + (set / 2) * 6 + distance * 2 + set % 2] = path;
                         used |= !string.IsNullOrEmpty(path);
                         signature = signature * 31 + (path?.GetHashCode() ?? 0);
                     }
                 }
                 m.ColorFar3[3] = used ? 1 : 0;
+                // The grass the game grows on it (blades; pebbles are left out): its cards' width and height and
+                // their density with the GrassDensityFactor setting (primary_view.hlsl GrassLayer).
+                m.Foliage[0] = 0;
+                m.Foliage[1] = 0;
+                m.Foliage[2] = 0;
+                m.Foliage[3] = 0;
+                object boxed = s_voxelFoliage(i);
+                if (boxed != null && s_foliageKind(boxed) == 0 && s_foliageDensity(boxed) > 0)
+                {
+                    Vector2 cardScale = s_foliageScale(boxed);
+                    m.Foliage[0] = cardScale.X;
+                    m.Foliage[1] = cardScale.Y;
+                    m.Foliage[2] = s_foliageDensity(boxed) * Math.Max(s_grassDensityFactor(), 0f);
+                }
+                signature = signature * 31 + m.Foliage[0].GetHashCode() + m.Foliage[1].GetHashCode() * 7 +
+                            m.Foliage[2].GetHashCode() * 13;
                 signature = signature * 31 + das.GetHashCode();
                 signature = signature * 31 + far1.GetHashCode() + far2.GetHashCode() * 7 + far3.GetHashCode() * 13;
                 signature = signature * 31 + tiling.GetHashCode() + color.GetHashCode() * 3;
@@ -1432,6 +1526,7 @@ namespace SpaceEngineers.RTHWAccel
                     materials.Add(material);
                 }
             }
+            int glassParts = AddModelGlassParts(lod, ref partCount, materials);
             var desc = new RtMeshDesc
             {
                 Size = (uint)sizeof(RtMeshDesc),
@@ -1448,6 +1543,7 @@ namespace SpaceEngineers.RTHWAccel
             };
             entry = Register(ref desc, partCount, vb0);
             entry.Materials = materials.ToArray();
+            entry.GlassParts = glassParts;
             RefreshPartSlots(entry, lod);
             s_modelMeshes[lod] = entry;
             found = entry;
@@ -1457,6 +1553,47 @@ namespace SpaceEngineers.RTHWAccel
         // A GeometryStage2 LOD part the mesh is registered with (ModelMesh, AddPart).
         private static bool ModelPart(object part, int technique) =>
             !Unmirrored(technique) && s_partIndexCount(part) > 0 && s_partIndexStart(part) >= 0;
+
+        private static readonly HashSet<int> s_otherTransparentLogged = new HashSet<int>();
+
+        // A GeometryStage2 LOD's glass (its transparent parts: windows and other glass blocks, drawn by the game's
+        // MyTransparentRenderPass with the same glass shader as the old pipeline's) as glass parts after the G-buffer's
+        // (kPartGlass, as GlassPart): every ray passes them, the camera's rays find them for their reflection. Their
+        // number.
+        private static int AddModelGlassParts(object lod, ref int partCount, List<uint> materials)
+        {
+            if (!GlassReflections || s_mirrorTransparent)
+                return 0;
+            IList parts = s_lodTransparentParts(lod);
+            if (parts == null)
+                return 0;
+            int added = 0;
+            foreach (object part in parts)
+            {
+                int technique = s_partTechnique(part);
+                var transparent = s_partTransparentMaterial(part) as VRageRender.MyTransparentMaterial;
+                if (technique != TechniqueGlass || transparent == null)
+                {
+                    lock (s_otherTransparentLogged)
+                    {
+                        if (s_otherTransparentLogged.Add(technique))
+                            Log.Info($"Scene mirror: a model's transparent part with technique {technique} " +
+                                     $"(material {transparent?.Id.ToString() ?? "none"}) is not mirrored as glass.");
+                    }
+                    continue;
+                }
+                if (s_partIndexCount(part) <= 0 || s_partIndexStart(part) < 0)
+                    continue;
+                uint material = GlassMaterial(transparent.Id);
+                if (material == 0)
+                    continue;
+                AddPart(ref partCount, s_partIndexStart(part), s_partIndexCount(part), 0, TechniqueGlass,
+                    !transparent.TriangleFaceCulling, material);
+                materials.Add(material);
+                ++added;
+            }
+            return added;
+        }
 
         // The mesh a skinned GeometryStage2 instance draws: its LOD's mesh with the model instance's bindings
         // (MyLodInstance.GBufferParts, by the LOD's part index) as the parts' materials, a variant where they differ
@@ -1509,6 +1646,13 @@ namespace SpaceEngineers.RTHWAccel
                 if (count == s_variantMaterials.Length)
                     Array.Resize(ref s_variantMaterials, count * 2);
                 s_variantMaterials[count++] = Material(textures, Masked(technique) ? 1u : 0u);
+            }
+            // The LOD's glass parts as registered (a skin changes no glass).
+            for (int i = entry.Materials.Length - entry.GlassParts; i < entry.Materials.Length; i++)
+            {
+                if (count == s_variantMaterials.Length)
+                    Array.Resize(ref s_variantMaterials, count * 2);
+                s_variantMaterials[count++] = entry.Materials[i];
             }
             resolved.Handle = VariantOf(entry, mesh, count);
             resolved.Parts = indices.ToArray();
@@ -1606,7 +1750,7 @@ namespace SpaceEngineers.RTHWAccel
                     s_readProxy(part, ref proxy);
                     if (!RegisteredPart(in proxy, index))
                         continue;
-                    uint material = Material(s_proxyTextures(proxy.MaterialProxy), PartMaterialFlags(in proxy));
+                    uint material = PartMaterial(in proxy);
                     bool canHide = (proxy.Flags & SkipInMainView) != 0 || (known != null && known.Contains(registered.Count));
                     AddPart(ref partCount, proxy.StartIndex, proxy.IndexCount, proxy.BaseVertex, proxy.Technique,
                         proxy.DoubleSided, material, canHide);
@@ -1665,7 +1809,54 @@ namespace SpaceEngineers.RTHWAccel
 
         // A proxy part an old-pipeline mesh is registered with.
         private static bool RegisteredPart(in ProxyState proxy, int meshIndex) =>
-            proxy.Mesh == meshIndex && !Unmirrored(proxy.Technique) && proxy.IndexCount > 0 && proxy.StartIndex >= 0;
+            proxy.Mesh == meshIndex && (!Unmirrored(proxy.Technique) || GlassPart(in proxy)) && proxy.IndexCount > 0 &&
+            proxy.StartIndex >= 0;
+
+        // A glass part mirrored as glass (kPartGlass): every ray passes it as before, the camera's rays find it for its
+        // reflection (primary_view.hlsl GlassReflection). Its transparent material must be known (GlassMaterial).
+        private static bool GlassPart(in ProxyState proxy) =>
+            GlassReflections && !s_mirrorTransparent && proxy.Technique == TechniqueGlass &&
+            GlassMaterial(proxy.MaterialName) != 0;
+
+        // Glass reflections traced (the GlassReflections setting): glass parts are mirrored as glass. Read when a mesh
+        // is registered: meshes registered before a change keep their parts.
+        internal static volatile bool GlassReflections = true;
+        private static readonly Dictionary<VRage.Utils.MyStringId, uint> s_glassMaterials =
+            new Dictionary<VRage.Utils.MyStringId, uint>();
+
+        // A glass part's transparent material, found by its material's name as the game's transparent passes find it
+        // (MyTransparentModelPass.RecordCommandsInternal: MyTransparentMaterials; GeometryStage2's transparent parts
+        // hold the same material): its color texture, its gloss texture (the reflection's gloss is that texture's
+        // alpha plus GlossTextureAdd), its Reflectivity and Fresnel (the reflection's share in the game's glass
+        // shader). 0: no such material.
+        private static uint GlassMaterial(VRage.Utils.MyStringId name)
+        {
+            // Also from the walk's worker threads (RegisteredPart).
+            lock (s_glassMaterials)
+            {
+                if (s_glassMaterials.TryGetValue(name, out uint known))
+                    return known;
+            }
+            uint handle = 0;
+            if (VRageRender.MyTransparentMaterials.TryGetMaterial(name, out VRageRender.MyTransparentMaterial m) && m != null)
+            {
+                string color = string.IsNullOrEmpty(m.Texture) ? null : s_textureFullPath(m.Texture);
+                string gloss = string.IsNullOrEmpty(m.GlossTexture) ? null : s_textureFullPath(m.GlossTexture);
+                handle = NativeApi.RtMaterialCreate(4, color, gloss, null, null, new IntPtr[4], m.GlossTextureAdd,
+                                                    Math.Max(m.Reflectivity, 0), Math.Max(m.Fresnel, 0));
+                Log.Info($"Scene mirror: glass material {name} ({m.Texture ?? "-"}, {m.GlossTexture ?? "-"}; gloss added " +
+                         $"{m.GlossTextureAdd:F2}, reflectivity {m.Reflectivity:F2}, fresnel {m.Fresnel:F2}) -> {handle}.");
+            }
+            lock (s_glassMaterials)
+                s_glassMaterials[name] = handle;
+            return handle;
+        }
+
+        // A registered part's material: a glass part's transparent material, else its bound textures'.
+        private static uint PartMaterial(in ProxyState proxy) =>
+            proxy.Technique == TechniqueGlass && GlassPart(in proxy)
+                ? GlassMaterial(proxy.MaterialName)
+                : Material(s_proxyTextures(proxy.MaterialProxy), PartMaterialFlags(in proxy));
 
         private static uint PartMaterialFlags(in ProxyState proxy)
         {
@@ -1725,7 +1916,7 @@ namespace SpaceEngineers.RTHWAccel
                     continue;
                 if (count == s_variantMaterials.Length)
                     Array.Resize(ref s_variantMaterials, count * 2);
-                s_variantMaterials[count++] = Material(s_proxyTextures(proxy.MaterialProxy), PartMaterialFlags(in proxy));
+                s_variantMaterials[count++] = PartMaterial(in proxy);
             }
             return VariantOf(entry, mesh, count);
         }
@@ -1795,8 +1986,10 @@ namespace SpaceEngineers.RTHWAccel
                 IndexStart = (uint)indexStart,
                 IndexCount = (uint)indexCount,
                 BaseVertex = baseVertex,
-                Flags = (Masked(technique) ? 1u : 0u) | (doubleSided ? 2u : 0u) | (hideable ? 4u : 0u) |
-                        DecalFlags(technique),
+                Flags = technique == TechniqueGlass
+                            ? 64u | (doubleSided ? 128u : 0u)  // glass (scene.h kPartGlass): culls nothing of its mesh
+                            : (Masked(technique) ? 1u : 0u) | (doubleSided ? 2u : 0u) | (hideable ? 4u : 0u) |
+                              DecalFlags(technique),
                 Material = material,
             };
         }

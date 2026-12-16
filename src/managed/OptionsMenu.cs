@@ -83,7 +83,7 @@ namespace SpaceEngineers.RTHWAccel
                 visualStyle: MyGuiControlButtonStyleEnum.Default,
                 originAlign: MyGuiDrawAlignEnum.HORISONTAL_RIGHT_AND_VERTICAL_TOP, text: new StringBuilder("Path tracing"),
                 textScale: 0.8f, textAlignment: MyGuiDrawAlignEnum.HORISONTAL_CENTER_AND_VERTICAL_CENTER,
-                toolTip: "The plugin's settings: lighting, denoiser, DLSS mode, DLSS Frame Generation, lamps.",
+                toolTip: "The plugin's settings: lighting, tracing quality, denoiser, upscaling, frame generation, lamps.",
                 onButtonClick: _ => MyGuiSandbox.AddScreen(new PathTracingScreen(s_settings)));
             open.Name = "PathTracing";
             screen.Controls.Add(open);
@@ -101,9 +101,10 @@ namespace SpaceEngineers.RTHWAccel
     // The plugin's settings screen: the settings that change while playing, applied at once and written to the INI.
     internal sealed class PathTracingScreen : MyGuiScreenBase
     {
-        private static readonly Vector2 kSize = new Vector2(0.56f, 0.81f);
-        private const float kRowStep = 0.05f;
+        private static readonly Vector2 kSize = new Vector2(0.56f, 0.96f);
+        private const float kRowStep = 0.047f;  // 15 rows between the separators
         private readonly Settings m_settings;
+        private MyGuiControlCombobox m_tracingQuality;
         private MyGuiControlCombobox m_upscaler;
         private MyGuiControlCombobox m_dlssMode;
         private MyGuiControlSlider m_fsrSharpness;
@@ -129,7 +130,8 @@ namespace SpaceEngineers.RTHWAccel
 
         public override string GetFriendlyName() => "PathTracingSettings";
 
-        // The upscaling mode and frame generation drop-downs, for the automated check.
+        // The tracing quality, upscaling mode and frame generation drop-downs, for the automated check.
+        internal MyGuiControlCombobox TracingQualityCombobox => m_tracingQuality;
         internal MyGuiControlCombobox DlssModeCombobox => m_dlssMode;
         internal MyGuiControlCombobox FrameGenerationCombobox => m_frameGeneration;
 
@@ -162,6 +164,26 @@ namespace SpaceEngineers.RTHWAccel
                 m_settings.GateMode = mode;
                 NativeApi.RtSetGateMode(mode);
                 Hotkeys.SetTracedMode(mode);
+                Save();
+            };
+            y += kRowStep;
+
+            Label("Tracing quality", left, y);
+            m_tracingQuality = Combobox(right, y,
+                "What the path tracer spends on each pixel it traces. High: the full path. Medium: fewer light " +
+                "samples per pixel, and rougher surfaces reuse the bounced light for their reflections (cheaper, a " +
+                "little noisier). Low: also half the pixels trace the bounced light each frame (cheaper still, " +
+                "noisier). The upscaling mode sets how many pixels are traced, and saves the most. The traced " +
+                "textures follow the game's Texture quality.");
+            m_tracingQuality.AddItem((long)TracingQuality.High, "High", null, null, false);
+            m_tracingQuality.AddItem((long)TracingQuality.Medium, "Medium", null, null, false);
+            m_tracingQuality.AddItem((long)TracingQuality.Low, "Low", null, null, false);
+            m_tracingQuality.SelectItemByKey((long)m_settings.TracingQuality, false);
+            m_tracingQuality.ItemSelected += () =>
+            {
+                m_settings.TracingQuality = (TracingQuality)m_tracingQuality.GetSelectedKey();
+                NativeApi.RtSetOption(RtOption.TracingQuality, (int)m_settings.TracingQuality);
+                Log.Info($"Options screen: tracing quality {Settings.TracingQualityName(m_settings.TracingQuality)}.");
                 Save();
             };
             y += kRowStep;
@@ -207,8 +229,10 @@ namespace SpaceEngineers.RTHWAccel
             Label("Upscaling mode", left, y);
             m_dlssMode = Combobox(right, y,
                 "Native traces the light at full resolution (DLAA with Ray Reconstruction, FSR's native AA); the other " +
-                "modes trace it smaller and let Ray Reconstruction or FSR upscale it (much cheaper, softer). The " +
-                "game's own rendering keeps its resolution.");
+                "modes trace it smaller and let Ray Reconstruction or FSR upscale it (much cheaper, softer). Auto " +
+                "picks Quality with FSR, and with Ray Reconstruction one by your resolution: Quality at 1080p, " +
+                "Balanced at 1440p, Performance at 4K. The game's own rendering keeps its resolution.");
+            m_dlssMode.AddItem((long)DlssMode.Auto, "Auto", null, null, false);
             m_dlssMode.AddItem((long)DlssMode.Dlaa, "Native", null, null, false);
             m_dlssMode.AddItem((long)DlssMode.Quality, "Quality", null, null, false);
             m_dlssMode.AddItem((long)DlssMode.Balanced, "Balanced", null, null, false);
@@ -270,6 +294,38 @@ namespace SpaceEngineers.RTHWAccel
                 {
                     m_settings.DecalLights = on;
                     NativeApi.RtSetDecalLights(on);
+                });
+            y += kRowStep;
+
+            Checkbox("Grass takes the traced light", left, right, y, m_settings.Grass,
+                "Grass on planets is lit by the path tracer: shadows of trees, ships and hills, light from the sky, " +
+                "bounced light and lamps. Off: the game's own light on grass.",
+                on =>
+                {
+                    m_settings.Grass = on;
+                    NativeApi.RtSetOption(RtOption.Grass, on ? 1f : 0f);
+                });
+            y += kRowStep;
+
+            Checkbox("Grass shades itself", left, right, y, m_settings.GrassShadows,
+                "Grass darkens toward its roots and the ground under it: the sun, the sky and lamps reach them " +
+                "through the grass in front, the more of it the denser the grass grows.",
+                on =>
+                {
+                    m_settings.GrassShadows = on;
+                    NativeApi.RtSetOption(RtOption.GrassShadows, on ? 1f : 0f);
+                });
+            y += kRowStep;
+
+            Checkbox("Glass reflects the traced scene", left, right, y, m_settings.GlassReflections,
+                "Windows and other glass reflect what the path tracer sees, sharp on clear glass and blurred on " +
+                "frosted glass, instead of the game's reflection map. Glass loaded while this was off reflects once " +
+                "the world is loaded again.",
+                on =>
+                {
+                    m_settings.GlassReflections = on;
+                    SceneMirror.GlassReflections = on;
+                    NativeApi.RtSetOption(RtOption.GlassReflections, on ? 1f : 0f);
                 });
             y += kRowStep;
 

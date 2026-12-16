@@ -26,6 +26,7 @@ internal static class ManagedTests
         s_bin64 = Path.GetFullPath(Path.Combine(s_shaders, "..", "..", "Bin64"));
         AppDomain.CurrentDomain.AssemblyResolve += ResolveFromGame;
         Run(nameof(PatchAnchorsMatchOnce), PatchAnchorsMatchOnce);
+        Run(nameof(GlassPatchAnchorsMatchOnce), GlassPatchAnchorsMatchOnce);
         Run(nameof(PatchedShadersCompileInEveryVariant), PatchedShadersCompileInEveryVariant);
         Run(nameof(UnpatchedShadersCompile), UnpatchedShadersCompile);
         Run(nameof(PatchRefusesPatchedText), PatchRefusesPatchedText);
@@ -35,6 +36,7 @@ internal static class ManagedTests
         Run(nameof(DecalMirrorMembersResolve), DecalMirrorMembersResolve);
         Run(nameof(ProbePixelsParse), ProbePixelsParse);
         Run(nameof(HotkeysParse), HotkeysParse);
+        Run(nameof(QualitySettingsParse), QualitySettingsParse);
         Run(nameof(PhotoControlsWork), PhotoControlsWork);
         Run(nameof(GameFrameLayoutMatches), GameFrameLayoutMatches);
         Console.WriteLine(s_failures == 0 ? "all tests passed" : $"{s_failures} check(s) failed");
@@ -102,6 +104,36 @@ internal static class ManagedTests
         Check(Settings.KeyCombo("Alt+7") == ('7' | Settings.ComboAlt), "Alt+7");
         foreach (string bad in new[] { "", "Ctrl+", "Win+F2", "F2+Ctrl", "Ctrl+Enter", "+F2" })
             Check(Settings.KeyCombo(bad) == 0, "'" + bad + "' is not a key combination");
+    }
+
+    // [RayTracing] TracingQuality and TextureQuality: their names to levels (any case and spacing), anything else to the
+    // fallback, and the names the options screen writes back read as the same levels.
+    private static void QualitySettingsParse()
+    {
+        Check(Settings.ParseTracingQuality(" Medium ", TracingQuality.High) == TracingQuality.Medium, "Medium");
+        Check(Settings.ParseTracingQuality("low", TracingQuality.High) == TracingQuality.Low, "low");
+        Check(Settings.ParseTracingQuality("HIGH", TracingQuality.Low) == TracingQuality.High, "HIGH");
+        foreach (string bad in new[] { "", "ultra", "1", null })
+            Check(Settings.ParseTracingQuality(bad, TracingQuality.Medium) == TracingQuality.Medium,
+                "'" + bad + "' keeps the fallback");
+        foreach (TracingQuality quality in new[] { TracingQuality.High, TracingQuality.Medium, TracingQuality.Low })
+            Check(Settings.ParseTracingQuality(Settings.TracingQualityName(quality), TracingQuality.High) == quality,
+                quality + " reads back");
+        Check(Settings.ParseTextureQuality("game", 2) == -1, "game");
+        Check(Settings.ParseTextureQuality(" LOW", -1) == 0, "LOW");
+        Check(Settings.ParseTextureQuality("medium", -1) == 1, "medium");
+        Check(Settings.ParseTextureQuality("high", -1) == 2, "high");
+        foreach (string bad in new[] { "", "extreme", "2", null })
+            Check(Settings.ParseTextureQuality(bad, -1) == -1, "'" + bad + "' keeps the fallback");
+        foreach (int quality in new[] { -1, 0, 1, 2 })
+            Check(Settings.ParseTextureQuality(Settings.TextureQualityName(quality), 5) == quality,
+                quality + " reads back");
+        // [RayTracing] UpscalingMode: auto (the default) and the others, written back as read.
+        Check(Settings.ParseDlssMode(" Auto", DlssMode.Dlaa) == DlssMode.Auto, "Auto");
+        Check(new Settings().DlssMode == DlssMode.Auto, "auto is the default");
+        foreach (DlssMode mode in new[] { DlssMode.Auto, DlssMode.Dlaa, DlssMode.Quality, DlssMode.Balanced,
+                                          DlssMode.Performance, DlssMode.UltraPerformance })
+            Check(Settings.ParseDlssMode(Settings.DlssModeName(mode), DlssMode.Quality) == mode, mode + " reads back");
     }
 
     // [Debug] FreeCamera's controls: Ctrl down, Shift/Alt speed, a roll independent of the speed, the wheel's zoom.
@@ -181,14 +213,15 @@ internal static class ManagedTests
         }
     }
 
-    // The same check the plugin runs in the game before it switches the shader root.
+    // The same check the plugin runs in the game before it switches the shader root (the optional patches too: each
+    // must apply and compile against the installed game's shaders, though the plugin would go on without it).
     private static void PatchedShadersCompileInEveryVariant()
     {
         string mirror = Path.Combine(Path.GetTempPath(), "SpaceEngineers.RTHWAccel.Tests", Guid.NewGuid().ToString("N"));
         try
         {
             ShaderPatch.CopyTree(s_shaders, mirror);
-            foreach (ShaderPatch.FilePatch patch in ShaderPatch.Files)
+            foreach (ShaderPatch.FilePatch patch in ShaderPatch.Files.Concat(ShaderPatch.OptionalFiles))
             {
                 string path = Path.Combine(mirror, patch.File);
                 string patched = ShaderPatch.ApplyEdits(File.ReadAllText(path), patch.Edits, out string error);
@@ -196,7 +229,7 @@ internal static class ManagedTests
                 if (patched != null)
                     File.WriteAllText(path, patched);  // as the plugin writes it
             }
-            foreach (ShaderPatch.FilePatch patch in ShaderPatch.Files)
+            foreach (ShaderPatch.FilePatch patch in ShaderPatch.Files.Concat(ShaderPatch.OptionalFiles))
             {
                 foreach (ShaderPatch.Variant variant in patch.Variants)
                 {
@@ -215,7 +248,7 @@ internal static class ManagedTests
     // Guards the compile check itself: the game's own files must pass it.
     private static void UnpatchedShadersCompile()
     {
-        foreach (ShaderPatch.FilePatch patch in ShaderPatch.Files)
+        foreach (ShaderPatch.FilePatch patch in ShaderPatch.Files.Concat(ShaderPatch.OptionalFiles))
         {
             foreach (ShaderPatch.Variant variant in patch.Variants)
             {
@@ -227,13 +260,28 @@ internal static class ManagedTests
 
     private static void PatchRefusesPatchedText()
     {
-        foreach (ShaderPatch.FilePatch patch in ShaderPatch.Files)
+        foreach (ShaderPatch.FilePatch patch in ShaderPatch.Files.Concat(ShaderPatch.OptionalFiles))
         {
             string patched = ShaderPatch.ApplyEdits(Original(patch), patch.Edits, out _);
             Check(ShaderPatch.ApplyEdits(patched ?? "", patch.Edits, out string error) == null,
                 $"{patch.File}: a second application was accepted");
             Check(error != null && error.Contains("already patched"), $"{patch.File}: unexpected reason: {error}");
         }
+    }
+
+    // The glass patch: its texture declared before the reflection's lines read it, every anchor met once.
+    private static void GlassPatchAnchorsMatchOnce()
+    {
+        string original = Original(ShaderPatch.Glass);
+        string patched = ShaderPatch.ApplyEdits(original, ShaderPatch.Glass.Edits, out string error);
+        Check(patched != null, $"{ShaderPatch.Glass.File}: patch refused: {error}");
+        if (patched == null)
+            return;
+        int declared = patched.IndexOf("Texture2D<float4> RtGlass : register(t24);", StringComparison.Ordinal);
+        int used = patched.IndexOf("RtGlass[", StringComparison.Ordinal);
+        Check(declared >= 0 && used > declared, $"{ShaderPatch.Glass.File}: the reflection is read before its declaration");
+        int sample = patched.IndexOf("float3 reflectionSample = AmbientSpecular(", StringComparison.Ordinal);
+        Check(sample >= 0 && used > sample, $"{ShaderPatch.Glass.File}: the probe's sample is not replaced after it is taken");
     }
 
     private static void PatchRefusesMissingAnchor()

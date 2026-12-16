@@ -7,6 +7,12 @@
 //     one's within its mask) and its mean emitted luminance; only when the
 //     material table changed
 //   1 reset: the counters, the key table and the cells' lists
+//   22 fine cells: per cell of the light grid, whether to fill it this frame:
+//     with the light tree, where a point's candidate came from it or from a
+//     cell around it in the latest frames (the points draw from the tree
+//     elsewhere), without it every cell (and with Option 1, the A/B); listed
+//     for pass 8, its mark for the passes that list or fill cells and for the
+//     points
 //   2 parts: per TLAS instance drawn in the main view within the grid's
 //     reach, its parts whose material can emit, counted by distance (First
 //     0), then (First 1, after pass 12) those of the nearest distance bins
@@ -35,7 +41,7 @@
 //     statistics only)
 //   6 blocks: prefix sums of the weights within blocks of kLightScanBlock
 //   7 totals: the blocks' offsets, the total weight, whether the list is used
-//   8 grid: per cell and slot, one light resampled from kGridCandidates
+//   8 grid: per cell pass 22 listed and slot, one light resampled from kGridCandidates
 //     candidates, kNearShare of them drawn from the cell's list (an entry by
 //     its weight there, a part's triangle by power within it), the others by
 //     weight from the whole list, by its strength at the cell (triangles:
@@ -89,7 +95,7 @@ cbuffer LightBuild : register(b2)
     uint Count;  // pass 0: materials; pass 2: TLAS instances; passes 3, 4, 5 and 10: lamps
     uint First;  // pass 0: the first material of this dispatch; passes 9 and 10: 0 counts, 1 lists (ListNear)
     // Pass 8: 1 for P2p's grid (lights drawn by power alone; the emitters-power-grid view); pass 2: 1 when the
-    // light tree samples (no part is beyond its reach).
+    // light tree samples (no part is beyond its reach); pass 22: 1 to fill every cell of the grid.
     uint Option;
 };
 
@@ -101,7 +107,7 @@ groupshared float gsB[64];
 groupshared float3 gsLow[64];  // per wave: a part's bounds (PartBounds)
 groupshared float3 gsHigh[64];
 groupshared uint gsBulb;
-// GridPass: the lists of the group's cells (GROUP_SIZE / kLightSlots of them).
+// GridPass: the lists of the group's cells (GROUP_SIZE / kLightSlots of them, consecutive in FineCellsPass's list).
 static const uint kGroupCells = GROUP_SIZE / kLightSlots;
 groupshared uint2 gsNear[kGroupCells * kLightCellEntries];
 
@@ -181,9 +187,12 @@ void ResetPass(uint slot)
 // reaches a cell, with its weight there. Counting (First 0) puts it in the cell's bin of its weight; listing
 // (First 1, after ThresholdPass) lists it unless its bin lies below the cell's threshold: those above it all
 // fit, from the list's start; those of the threshold's own bin follow as they come, while room remains. The
-// two passes reach the same cells with the same weights (the same code on the same data).
+// two passes reach the same cells with the same weights (the same code on the same data). Only the cells this
+// frame fills (FineCellsPass): no slot of the others is drawn from.
 void ListNear(uint cell, uint id, float weight)
 {
+    if (LightGrid[kLightCellMarks + cell].y != Frame)
+        return;
     uint bin = WeightBin(weight);
     if (First == 0)
     {
@@ -220,8 +229,8 @@ void ListNear(uint cell, uint id, float weight)
 // that bin's start in the list.
 void ThresholdPass(uint cell)
 {
-    if (cell >= kLightCells)
-        return;
+    if (cell >= kLightCells || LightGrid[kLightCellMarks + cell].y != Frame)
+        return;  // (a cell this frame does not fill lists nothing: ListNear)
     uint base = kLightCellBins + cell * (kLightWeightBins / 2);
     uint reaching = 0;
     for (uint p = 0; p < kLightWeightBins / 2; ++p)
@@ -1111,30 +1120,86 @@ void ScanTotalsPass(uint thread)
     }
 }
 
-// Pass 8: per cell and slot (a group: kGroupCells cells), one light resampled from kGridCandidates candidates
-// by its strength at the cell: kNearShare of them drawn from the cell's list (an entry by its weight there, a
-// part's triangle by power within it: FindPartLight), the others by weight from the whole list (FindLight);
-// each weighed by its probability under both (the list's share of it times a part's triangle's power within the
-// part, and its weight over the total), so that what the list lacks (a light past its reach, one too weak there
-// for a full list) is still found by weight. The dispatch covers the slots exactly (the group's barrier).
-void GridPass(uint slot, uint thread)
+// Pass 22, per cell of the grid's fine level (before the passes that list or fill cells): filled this frame where a
+// point's candidate came from it or from one of the 26 cells around it in the latest kLevelUseFrames frames (the
+// margin keeps the cells filled for the points that move into the next cell between frames: the grid moves with the
+// camera), all of them without the light tree (whose walks stand in for the others: primary_view.hlsl
+// LightCandidates) or with Option 1 (the A/B); its fill mark (what the points, ListNear and ThresholdPass check) and
+// its place in the list GridPass fills; statistic 126: the cells filled.
+void FineCellsPass(uint cell)
 {
-    if (!LightsActive())
+    bool fill = false;
+    if (cell < kLightCells)
     {
-        LightGrid[slot] = uint2(kNoLight, 0);
+        fill = LightTreeOn == 0 || Option != 0;
+        int3 c = int3(CellCoordinates(cell));
+        for (int z = max(c.z - 1, 0); z <= min(c.z + 1, (int)kLightGridSize - 1) && !fill; ++z)
+        {
+            for (int y = max(c.y - 1, 0); y <= min(c.y + 1, (int)kLightGridSize - 1) && !fill; ++y)
+            {
+                for (int x = max(c.x - 1, 0); x <= min(c.x + 1, (int)kLightGridSize - 1) && !fill; ++x)
+                {
+                    uint used = LightGrid[kLightCellMarks + CellIndex(uint3(x, y, z))].x;
+                    fill = Frame - used <= kLevelUseFrames;  // (unsigned: none from before a reset of the frames)
+                }
+            }
+        }
+    }
+    uint filled = WaveActiveCountBits(fill);
+    uint first = 0;
+    if (WaveIsFirstLane() && filled != 0)
+    {
+        LightCounters.InterlockedAdd(kLightFineFill * 4, filled, first);
+        Stats.InterlockedAdd(126 * 4, filled);
+    }
+    first = WaveReadLaneFirst(first);
+    if (fill)
+    {
+        LightGrid[kLightFineList + first + WavePrefixCountBits(fill)].x = cell;
+        LightGrid[kLightCellMarks + cell].y = Frame;
+    }
+}
+
+// Pass 8: per cell FineCellsPass listed and slot (a group: kGroupCells cells, consecutive in the list), one light
+// resampled from kGridCandidates candidates by its strength at the cell: kNearShare of them drawn from the cell's list
+// (an entry by its weight there, a part's triangle by power within it: FindPartLight), the others by weight from the
+// whole list (FindLight); each weighed by its probability under both (the list's share of it times a part's
+// triangle's power within the part, and its weight over the total), so that what the list lacks (a light past its
+// reach, one too weak there for a full list) is still found by weight. The dispatch covers the slots of every cell
+// (the groups past the list's end leave at once; the others' barrier).
+void GridPass(uint id, uint thread)
+{
+    uint fills = min(LightCounters.Load(kLightFineFill * 4), kLightCells);
+    uint groupFirst = (id - thread) / kLightSlots;  // the group's first cell in the list
+    if (groupFirst >= fills)
+        return;  // the whole group
+    uint item = id / kLightSlots;  // this thread's cell in the list
+    bool filling = item < fills;
+    uint cell = filling ? LightGrid[kLightFineList + item].x : 0;
+    uint slot = cell * kLightSlots + id % kLightSlots;
+    if (!LightsActive())  // (the frame's: the whole group)
+    {
+        if (filling)
+            LightGrid[slot] = uint2(kNoLight, 0);
         return;
     }
     // The lists of the group's cells.
-    uint cell = slot / kLightSlots;
-    uint groupCell = cell - thread / kLightSlots;
     for (uint k = thread; k < kGroupCells * kLightCellEntries; k += GROUP_SIZE)
     {
-        uint c = groupCell + k / kLightCellEntries;
+        uint listed = groupFirst + k / kLightCellEntries;
         uint e = k % kLightCellEntries;
-        uint listed = ListedCount(LightGrid[kLightCellCounts + c].x);
-        gsNear[k] = e < listed ? LightGrid[kLightCellLists + c * kLightCellEntries + e] : uint2(kNoPart, 0);
+        uint2 entry = uint2(kNoPart, 0);
+        if (listed < fills)
+        {
+            uint c = LightGrid[kLightFineList + listed].x;
+            if (e < ListedCount(LightGrid[kLightCellCounts + c].x))
+                entry = LightGrid[kLightCellLists + c * kLightCellEntries + e];
+        }
+        gsNear[k] = entry;
     }
     GroupMemoryBarrierWithGroupSync();
+    if (!filling)
+        return;
     uint listBase = (thread / kLightSlots) * kLightCellEntries;
     uint2 cellCounters = LightGrid[kLightCellCounts + cell];
     uint nearCount = ListedCount(cellCounters.x);
@@ -1337,6 +1402,8 @@ void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint thread 
         TreeSlotsPass(id.x);
     else if (Pass == 20)
         LevelCellsPass(id.x);
+    else if (Pass == 22)
+        FineCellsPass(id.x);
     else
         LevelSlotsPass(group.x, thread);
 }

@@ -30,13 +30,14 @@ param(
     [ValidateSet('', 'off', 'roundtrip', 'overlay', 'replace')][string]$GateMode = '',
     # Shortcuts for the play profile: [RayTracing] DebugView (lit, lit-raw, ...),
     # Denoiser, UpscalingMode (-DlssMode or -UpscalingMode; native and dlaa are
-    # the same), Upscaler (with the plugin's filter: auto, fsr, off),
+    # the same; auto: quality with FSR, by the resolution with Ray
+    # Reconstruction), Upscaler (with the plugin's filter: auto, fsr, off),
     # CharacterLights, LampIntensity and EmissiveIntensity (numbers, 0 to 100;
     # empty: the INI's).
     [string]$DebugView = '',
     [ValidateSet('', 'auto', 'rr', 'filter')][string]$Denoiser = '',
     [Alias('UpscalingMode')]
-    [ValidateSet('', 'dlaa', 'native', 'quality', 'balanced', 'performance', 'ultra-performance')][string]$DlssMode = '',
+    [ValidateSet('', 'auto', 'dlaa', 'native', 'quality', 'balanced', 'performance', 'ultra-performance')][string]$DlssMode = '',
     [ValidateSet('', 'auto', 'fsr', 'off')][string]$Upscaler = '',
     [ValidateSet('', 'on', 'off')][string]$CharacterLights = '',
     [ValidateSet('', 'on', 'off')][string]$DecalLights = '',
@@ -46,6 +47,13 @@ param(
     [string]$FsrSharpness = '',
     # [RayTracing] FrameGeneration, the player's choice: off, auto, dlss, fsr (empty: the INI's).
     [ValidateSet('', 'off', 'auto', 'dlss', 'fsr')][string]$FrameGeneration = '',
+    # [RayTracing] TracingQuality: high, medium, low; TextureQuality: game, high, medium, low (empty: the INI's).
+    [ValidateSet('', 'high', 'medium', 'low')][string]$TracingQuality = '',
+    [ValidateSet('', 'game', 'high', 'medium', 'low')][string]$TextureQuality = '',
+    # [Debug] QualitySequence: each tracing quality natively and upscaled, then each texture quality; timings.
+    [switch]$Quality,
+    # [Debug] OptimizationSequence: the optimizations' A/B natively and upscaled, then the auto upscaling mode; timings.
+    [switch]$Optimizations,
     # [Debug] InspectorSequence: every gate mode in turn, screenshots, timings.
     [switch]$Inspector,
     # [Debug] FreeCamera: the game's spectator camera (F8) in this world even if it does not allow it.
@@ -190,6 +198,10 @@ if ($Denoiser) { $ini = Set-IniValue $ini 'RayTracing' 'Denoiser' $Denoiser }
 if ($DlssMode) { $ini = Set-IniValue $ini 'RayTracing' 'UpscalingMode' $DlssMode }
 if ($Upscaler) { $ini = Set-IniValue $ini 'RayTracing' 'Upscaler' $Upscaler }
 if ($FrameGeneration) { $ini = Set-IniValue $ini 'RayTracing' 'FrameGeneration' $FrameGeneration }
+if ($TracingQuality) { $ini = Set-IniValue $ini 'RayTracing' 'TracingQuality' $TracingQuality }
+if ($TextureQuality) { $ini = Set-IniValue $ini 'RayTracing' 'TextureQuality' $TextureQuality }
+if ($Quality) { $ini = Set-IniValue $ini 'Debug' 'QualitySequence' 'true' }
+if ($Optimizations) { $ini = Set-IniValue $ini 'Debug' 'OptimizationSequence' 'true' }
 if ($CharacterLights) {
     $ini = Set-IniValue $ini 'RayTracing' 'CharacterLights' $(if ($CharacterLights -eq 'on') { 'true' } else { 'false' })
 }

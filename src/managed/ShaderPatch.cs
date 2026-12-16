@@ -147,8 +147,83 @@ namespace SpaceEngineers.RTHWAccel
             },
         };
 
+        // Glass (Geometry/Materials/Glass/Pixel.hlsl, the game's transparent pass): the traced reflection (t24, bound
+        // by the plugin before the pass draws glass: rt_core.cpp BindGlass; rgb the reflected light, a the view depth
+        // of the glass it belongs to; an unbound slot reads zero) in place of the environment probe's sample where
+        // this fragment is that glass, the probe's elsewhere (a pane behind the first, glass the rays do not mirror).
+        // It is traced once per pixel and frame (a rough pane's along random directions of its lobe) and averaged over
+        // a few frames; here it is also averaged over the same glass around the fragment, over a disc the wider the
+        // rougher the glass (a pixel or so for a mirror), each sample weighted down by its brightness (lone bright
+        // samples of small lights fade instead of speckling). The game's own BRDF lookup and blending stay.
+        public static readonly FilePatch Glass = new FilePatch
+        {
+            File = @"Geometry\Materials\Glass\Pixel.hlsl",
+            Edits = new[]
+            {
+                new Edit
+                {
+                    Anchor = "#include <Lighting/LightingModel.hlsli>",
+                    Before = false,
+                    Lines = new[]
+                    {
+                        "// " + Marker + ": the traced glass reflections, bound by the plugin (an unbound slot reads zero).",
+                        "Texture2D<float4> RtGlass : register(t24);",
+                    },
+                },
+                new Edit
+                {
+                    Anchor = "float3 reflectionSample = AmbientSpecular(",
+                    Before = false,
+                    Lines = new[]
+                    {
+                        "        { // " + Marker + ": the traced reflection where this is the glass the rays found",
+                        "            uint2 rtSize;",
+                        "            RtGlass.GetDimensions(rtSize.x, rtSize.y);",
+                        "            float2 rtCenter = pixel.screen_position.xy * float2(rtSize) / frame_.Screen.resolution;",
+                        "            float rtGloss = saturate(textureNGSample.w + glossTextureAdd);",
+                        "            // Averaged over the same glass around the fragment: 12 samples over a disc (traced pixels; turned per",
+                        "            // pixel), each weighted down by its brightness.",
+                        "            float rtRadius = 1 + (1 - rtGloss) * 24 * rtSize.y / 1080;",
+                        "            float rtTurn = frac(52.9829189 * frac(dot(pixel.screen_position.xy, float2(0.06711056, 0.00583715)))) * 6.2831853;",
+                        "            float4 rtSum = 0;",
+                        "            [unroll]",
+                        "            for (uint rtTap = 0; rtTap < 12; ++rtTap)",
+                        "            {",
+                        "                float rtAngle = rtTurn + rtTap * 2.3999632;",
+                        "                float2 rtAt = rtCenter + rtRadius * sqrt((rtTap + 0.5) / 12) * float2(cos(rtAngle), sin(rtAngle));",
+                        "                float4 rtGlass = RtGlass[min(uint2(max(rtAt, 0)), max(rtSize, 1) - 1)];",
+                        "                if (rtGlass.a > 0 && abs(rtGlass.a + output.depth) < 0.02 * rtGlass.a + 0.02)",
+                        "                    rtSum += float4(rtGlass.rgb, 1) / (1 + dot(rtGlass.rgb, float3(0.2126, 0.7152, 0.0722)));",
+                        "            }",
+                        "            if (rtSum.w > 0)",
+                        "            {",
+                        "                float rtNv = saturate(dot(pixel.custom.normal, viewVector));",
+                        "                float2 rtBrdf = AmbientBRDFTex.Sample(DefaultSampler, float2(rtGloss, rtNv));",
+                        "                // The reflection's share below (primary_view.hlsl GlassWeight): traced from 0.08, taking over by 0.12.",
+                        "                float rtWeight = (CalculateFresnel(rtNv, fresnel) + reflectivity) * 0.5;",
+                        "                reflectionSample = lerp(reflectionSample, rtSum.rgb / rtSum.w * (rtBrdf.x + rtBrdf.y), saturate((rtWeight - 0.08) / 0.04));",
+                        "            }",
+                        "        }",
+                    },
+                },
+            },
+            // The passes the game draws glass in (CacheGenerator.xml: every pass but the G-buffer's), with the
+            // instancing its windows use.
+            Variants = new[]
+            {
+                new Variant { Defines = new[] { "RENDERING_PASS=5" } },
+                new Variant { Defines = new[] { "RENDERING_PASS=5", "USE_SIMPLE_INSTANCING" } },
+                new Variant { Defines = new[] { "RENDERING_PASS=6" } },
+                new Variant { Defines = new[] { "RENDERING_PASS=2" } },
+                new Variant { Defines = new[] { "RENDERING_PASS=3" } },
+                new Variant { Defines = new[] { "RENDERING_PASS=1", "DEPTH_ONLY" } },
+            },
+        };
+
         // All or none: the traced lamps need the lamp passes patched, the lamp passes the sun pass.
         public static readonly FilePatch[] Files = { LightDir, LightPoint, LightSpot };
+        // Each on its own: one that cannot be patched keeps the game's file (the glass reflects its probe).
+        public static readonly FilePatch[] OptionalFiles = { Glass };
 
         // The patched text, or null and the reason.
         public static string ApplyEdits(string source, IReadOnlyList<Edit> edits, out string error)
@@ -178,7 +253,12 @@ namespace SpaceEngineers.RTHWAccel
         // Compiles one variant the way the game does (includes from `root`); null when it compiles.
         public static string Compile(string file, string root, Variant variant)
         {
-            ShaderMacro[] macros = variant.Defines.Select(name => new ShaderMacro(name, "1")).ToArray();
+            // "NAME" defines NAME as 1, "NAME=VALUE" as VALUE.
+            ShaderMacro[] macros = variant.Defines
+                .Select(define => define.Contains('=')
+                    ? new ShaderMacro(define.Substring(0, define.IndexOf('=')), define.Substring(define.IndexOf('=') + 1))
+                    : new ShaderMacro(define, "1"))
+                .ToArray();
             try
             {
                 using (var include = new IncludeHandler(root, Path.GetDirectoryName(file)))

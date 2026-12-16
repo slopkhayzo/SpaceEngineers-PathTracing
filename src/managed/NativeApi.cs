@@ -18,8 +18,8 @@ namespace SpaceEngineers.RTHWAccel
     // does not count those fields as blittable and may reorder them.
     internal static unsafe class NativeApi
     {
-        public const uint ExpectedVersion = 20;
-        public const uint ExpectedSize = 296;
+        public const uint ExpectedVersion = 21;
+        public const uint ExpectedSize = 304;
 
         // sert::RtOptions.
         [StructLayout(LayoutKind.Sequential)]
@@ -77,6 +77,7 @@ namespace SpaceEngineers.RTHWAccel
         private static delegate* unmanaged[Cdecl]<void> s_rtCaptureHudless;
         private static delegate* unmanaged[Cdecl]<char*, int, int> s_rtFrameGenStatus;
         private static delegate* unmanaged[Cdecl]<char*, int, int> s_rtFsrStatus;
+        private static delegate* unmanaged[Cdecl]<IntPtr, int, void> s_rtBindGlass;
 
         public static bool IsBound => s_log != null;
 
@@ -91,8 +92,8 @@ namespace SpaceEngineers.RTHWAccel
                 return $"native API table size {size}, expected {ExpectedSize}";
             if (version != ExpectedVersion)
                 return $"native API version {version}, expected {ExpectedVersion}";
-            if (sizeof(RtVoxelMaterial) != 224)
-                return $"RtVoxelMaterial is {sizeof(RtVoxelMaterial)} bytes, expected 224";
+            if (sizeof(RtVoxelMaterial) != 240)
+                return $"RtVoxelMaterial is {sizeof(RtVoxelMaterial)} bytes, expected 240";
             if (sizeof(RtFrame) != 544)
                 return $"RtFrame is {sizeof(RtFrame)} bytes, expected 544";
             if (sizeof(RtLight) != 104)
@@ -102,9 +103,9 @@ namespace SpaceEngineers.RTHWAccel
             if (sizeof(RtDecal) != 72)
                 return $"RtDecal is {sizeof(RtDecal)} bytes, expected 72";
             if (sizeof(RtMeshPart) != 20 || sizeof(RtMeshDesc) != 72 || sizeof(RtInstance) != 96 || sizeof(RtBucket) != 80 ||
-                sizeof(RtMaterialDesc) != 72)
+                sizeof(RtMaterialDesc) != 88)
                 return $"scene structs are {sizeof(RtMeshPart)}/{sizeof(RtMeshDesc)}/{sizeof(RtInstance)}/{sizeof(RtBucket)}/" +
-                       $"{sizeof(RtMaterialDesc)} bytes, expected 20/72/96/80/72";
+                       $"{sizeof(RtMaterialDesc)} bytes, expected 20/72/96/80/88";
             s_createHook = (delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr*, int>)*(IntPtr*)(bytes + 8);
             s_applyQueued = (delegate* unmanaged[Cdecl]<int>)*(IntPtr*)(bytes + 16);
             s_removeHook = (delegate* unmanaged[Cdecl]<IntPtr, int>)*(IntPtr*)(bytes + 24);
@@ -141,6 +142,7 @@ namespace SpaceEngineers.RTHWAccel
             s_rtCaptureHudless = (delegate* unmanaged[Cdecl]<void>)*(IntPtr*)(bytes + 272);
             s_rtFrameGenStatus = (delegate* unmanaged[Cdecl]<char*, int, int>)*(IntPtr*)(bytes + 280);
             s_rtFsrStatus = (delegate* unmanaged[Cdecl]<char*, int, int>)*(IntPtr*)(bytes + 288);
+            s_rtBindGlass = (delegate* unmanaged[Cdecl]<IntPtr, int, void>)*(IntPtr*)(bytes + 296);
             return null;
         }
 
@@ -287,6 +289,8 @@ namespace SpaceEngineers.RTHWAccel
                 return s_rtMeshVariant(mesh, pointer, (uint)count);
         }
 
+
+
         // `records`: the first count * stride bytes are copied.
         public static uint RtInstancingUpdate(uint instancing, byte[] records, int count, int stride)
         {
@@ -296,11 +300,15 @@ namespace SpaceEngineers.RTHWAccel
 
         public static void RtInstancingRelease(uint instancing) => s_rtInstancingRelease(instancing);
 
+        // Recording thread, before the game's transparent pass draws glass (bind): the traced glass reflections bound
+        // on the pass's context (its native ID3D11DeviceContext*); after the pass (not bind) the slot cleared.
+        public static void RtBindGlass(IntPtr deferredContext, bool bind) => s_rtBindGlass(deferredContext, bind ? 1 : 0);
+
         // A material from its four texture files (ColorMetal, NormalGloss, Extensions, Alphamask; null: the
         // game's default for the slot) or textures the game renders into (`rendered`, ID3D11Resource* per slot,
         // zero for none). Equal descriptions share a handle; 0 = refused.
         public static uint RtMaterialCreate(uint flags, string colorMetal, string normalGloss, string extensions, string alphamask,
-            IntPtr[] rendered)
+            IntPtr[] rendered, float glossAdd = 0, float reflectivity = 0, float fresnel = 0)
         {
             fixed (char* cm = colorMetal)
             fixed (char* ng = normalGloss)
@@ -319,6 +327,9 @@ namespace SpaceEngineers.RTHWAccel
                     RenderedNormalGloss = rendered[1],
                     RenderedExtensions = rendered[2],
                     RenderedAlphamask = rendered[3],
+                    GlossAdd = glossAdd,
+                    Reflectivity = reflectivity,
+                    Fresnel = fresnel,
                 };
                 return s_rtMaterialCreate(&desc);
             }
@@ -483,7 +494,7 @@ namespace SpaceEngineers.RTHWAccel
     internal struct RtMaterialDesc
     {
         public uint Size;
-        public uint Flags;  // 1 alpha masked, 2 metalness colorable
+        public uint Flags;  // 1 alpha masked, 2 metalness colorable, 4 glass
         public IntPtr ColorMetal;  // const wchar_t*, absolute path or null
         public IntPtr NormalGloss;
         public IntPtr Extensions;
@@ -493,6 +504,12 @@ namespace SpaceEngineers.RTHWAccel
         public IntPtr RenderedNormalGloss;
         public IntPtr RenderedExtensions;
         public IntPtr RenderedAlphamask;
+        // Glass (flag 4, the game's MyTransparentMaterial): the reflection's gloss is the NormalGloss texture's alpha
+        // plus GlossAdd (GlossTextureAdd); its share in the game's glass shader is (Schlick's term x Fresnel +
+        // Reflectivity) / 2.
+        public float GlossAdd;
+        public float Reflectivity;
+        public float Fresnel;
     }
 
     // sert::rt::RtVoxelMaterial: an entry of the game's voxel material table.
@@ -505,6 +522,9 @@ namespace SpaceEngineers.RTHWAccel
         public fixed float Far3[4];
         public fixed float ColorFar3[4];         // w: 1 for an entry in use
         public fixed long Textures[18];          // const wchar_t*: component * 6 + distance * 2 + axis
+        // The grass the game grows on it (MaterialFoliage, blades only): its cards' width and height (m), their
+        // density (cards per square metre with the GrassDensityFactor setting; 0: no grass), unused.
+        public fixed float Foliage[4];
     }
 
     // sert::rt::RtMeshDesc: a mesh's buffers on the game's device.
@@ -611,6 +631,24 @@ namespace SpaceEngineers.RTHWAccel
         Upscaler = 9,           // value: (int)Upscaler
         FsrSharpness = 10,      // 0 (off) to 1
         FsrDebugView = 11,      // diagnostics: FSR's debug view in the output (1) or not (0)
+        Grass = 12,             // 0 or 1: grass takes the traced light
+        SkipRays = 13,          // diagnostics: bits of the lit view's work left out (primary_view.hlsl kSkip*)
+        GrassShadows = 14,      // 0 or 1: grass shades itself and the ground under it
+        GlassReflections = 15,  // 0 or 1: glass reflects the traced scene
+        TracingQuality = 16,    // value: (int)TracingQuality
+        TextureQuality = 17,    // the traced textures' detail, as the game's MyTextureQuality: 0 low, 1 medium, 2 high
+        VoxelTextureQuality = 18,  // the same for the voxels' textures
+        TraceVariant = 19,      // diagnostics: the lit views' shader: 0 the lean one where nothing reads its statistics
+                                // (the default), 1 the full one, 2 the lean one (rt_core.cpp LeanTrace)
+        LightGridFill = 20,     // diagnostics: 0 the light grid's fine cells the points take (the default), 1 all
+    }
+
+    // sert::rt::Option::tracingQuality: what the lit views spend per pixel (primary_view.hlsl QualityLevel).
+    internal enum TracingQuality
+    {
+        High = 0,    // the full path: 8 new light candidates per pixel, 4 at a bounce's hit
+        Medium = 1,  // half the candidates; non-metals below gloss 0.5 (not 0.3) reflect the diffuse bounce's light
+        Low = 2,     // and every non-metal does; half the pixels trace the diffuse bounce (weighted twice)
     }
 
     // Frame generation as the player chooses it (Settings.FrameGenerationMode; NativeApi.RtSetPresenter's modes 0, 6,
@@ -640,6 +678,9 @@ namespace SpaceEngineers.RTHWAccel
         Balanced = 2,          // about 58 %
         Performance = 3,       // 50 %
         UltraPerformance = 4,  // about 33 %
+        Auto = 5,              // rt_core.cpp ResolveUpscaleMode: quality with FSR; with Ray Reconstruction one of them
+                               // by the game's resolution: quality up to 1200 lines, balanced up to 1600, performance
+                               // up to 2880, ultra performance above
     }
 
     // sert::rt::DebugView.

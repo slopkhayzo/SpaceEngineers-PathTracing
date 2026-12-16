@@ -36,14 +36,19 @@ set(sert_generated "${CMAKE_BINARY_DIR}/generated")
 set(sert_shader_headers "")
 # <name>_cs.h defines `variable` as the DXIL of `source` (entry point main). Denormal floats are preserved (shader
 # model 6.2 and up): integers kept in float bit patterns are denormals for small values, which the default mode lets a
-# GPU flush to zero in any float operation the compiler puts on them (met once on NVIDIA, main plan P2q).
+# GPU flush to zero in any float operation the compiler puts on them (met once on NVIDIA, main plan P2q). Any further
+# arguments are macro definitions (NAME=VALUE) for a variant of the source.
 function(sert_compute_shader name source profile variable)
     set(header "${sert_generated}/${name}_cs.h")
+    set(defines "")
+    foreach(define IN LISTS ARGN)
+        list(APPEND defines -D ${define})
+    endforeach()
     add_custom_command(
         OUTPUT "${header}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${sert_generated}"
         COMMAND "${SERT_DXC}" -nologo -T ${profile} -E main -O3 -denorm preserve -Qstrip_debug -Qstrip_reflect
-                -Fh "${header}" -Vn ${variable} "${CMAKE_SOURCE_DIR}/${source}"
+                ${defines} -Fh "${header}" -Vn ${variable} "${CMAKE_SOURCE_DIR}/${source}"
         DEPENDS "${CMAKE_SOURCE_DIR}/${source}" ${sert_shader_includes}
         COMMENT "Compiling ${source} (${profile})"
         VERBATIM
@@ -76,6 +81,9 @@ sert_compute_shader(decode_positions src/shaders/decode_positions.hlsl cs_6_2 g_
 sert_compute_shader(expand_blocks src/shaders/expand_blocks.hlsl cs_6_2 g_expandBlocksCs)
 sert_compute_shader(skin_vertices src/shaders/skin_vertices.hlsl cs_6_2 g_skinVerticesCs)
 sert_compute_shader(primary_view src/shaders/primary_view.hlsl cs_6_5 g_primaryViewCs)
+# The lean variant: the lit views alone, without statistics or probe records (primary_view.hlsl SERT_LEAN,
+# rt_core.cpp LeanTrace).
+sert_compute_shader(primary_view_lean src/shaders/primary_view.hlsl cs_6_5 g_primaryViewLeanCs SERT_LEAN=1)
 sert_compute_shader(fg_ui src/shaders/fg_ui.hlsl cs_6_2 g_fgUiCs)
 sert_d3d11_compute_shader(pack_gbuffer src/shaders/pack_gbuffer.hlsl g_packGbufferCs)
 sert_d3d11_compute_shader(env_atlas src/shaders/env_atlas.hlsl g_envAtlasCs)

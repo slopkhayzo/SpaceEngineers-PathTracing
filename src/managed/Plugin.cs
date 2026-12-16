@@ -275,6 +275,32 @@ namespace SpaceEngineers.RTHWAccel
                 NativeApi.RtSetOption(RtOption.ReflexMode, settings.FrameGenReflex);
             if (settings.SampleThreads)
                 NativeApi.RtSetOption(RtOption.SampleThreads, 1);
+            NativeApi.RtSetOption(RtOption.Grass, settings.Grass ? 1 : 0);
+            NativeApi.RtSetOption(RtOption.GrassShadows, settings.GrassShadows ? 1 : 0);
+            NativeApi.RtSetOption(RtOption.GlassReflections, settings.GlassReflections ? 1 : 0);
+            SceneMirror.GlassReflections = settings.GlassReflections;
+            Log.Info((settings.Grass ? "RT: grass takes the traced light (Grass = true)"
+                                     : "RT: grass keeps the game's own light (Grass = false)") +
+                     (settings.GrassShadows ? "; it shades itself and the ground under it (GrassShadows = true)"
+                                            : "; it shades nothing (GrassShadows = false)") +
+                     (settings.GlassReflections ? ". Glass reflects the traced scene (GlassReflections = true)."
+                                                : ". Glass keeps the game's reflections (GlassReflections = false)."));
+            NativeApi.RtSetOption(RtOption.TracingQuality, (int)settings.TracingQuality);
+            SceneMirror.TextureQualityOverride = settings.TextureQuality;
+            if (settings.TextureQuality >= 0)
+            {
+                NativeApi.RtSetOption(RtOption.TextureQuality, settings.TextureQuality);
+                NativeApi.RtSetOption(RtOption.VoxelTextureQuality, settings.TextureQuality);
+            }
+            Log.Info($"RT: tracing quality {Settings.TracingQualityName(settings.TracingQuality)} (TracingQuality); " +
+                     (settings.TextureQuality >= 0
+                         ? $"the traced textures at {Settings.TextureQualityName(settings.TextureQuality)} detail (TextureQuality)."
+                         : "the traced textures follow the game's texture quality (TextureQuality = game)."));
+            if (settings.SkipRays != 0)
+            {
+                NativeApi.RtSetOption(RtOption.SkipRays, settings.SkipRays);
+                Log.Info($"RT: the lit view leaves out its parts {settings.SkipRays} ([Debug] SkipRays; timing only).");
+            }
             s_render = render;
             if (settings.Presenter == "d3d12" || settings.FrameGeneration != "off")
                 StartPresenter(render, settings.FrameGeneration == "off" ? 1 : Settings.PresenterModeFor(settings.FrameGeneration));
@@ -289,6 +315,15 @@ namespace SpaceEngineers.RTHWAccel
                 Log.Error("The game's frame constants cannot be read; traced lighting uses defaults", exception);
             }
             LightingHooks.Install(render11);
+            try
+            {
+                LightingHooks.InstallGlass(render11);
+            }
+            catch (Exception exception)
+            {
+                // Glass keeps the game's reflections; everything else works.
+                Log.Error("The glass hook could not be installed; glass keeps the game's reflections", exception);
+            }
             if (settings.SceneMirror)
             {
                 try

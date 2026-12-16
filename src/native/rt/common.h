@@ -33,9 +33,10 @@ struct Devices {
     return (value + alignment - 1) / alignment * alignment;
 }
 
-// A committed buffer, or null.
+// A committed buffer, or null (`result`, when given: why).
 [[nodiscard]] ComPtr<ID3D12Resource> CreateBuffer(ID3D12Device* device, UINT64 size, D3D12_HEAP_TYPE type,
-                                                  D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state);
+                                                  D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state,
+                                                  HRESULT* result = nullptr);
 
 void Transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, D3D12_RESOURCE_STATES before,
                 D3D12_RESOURCE_STATES after);

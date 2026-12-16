@@ -280,15 +280,17 @@ void Atrous(int2 p)
 }
 
 // Ray Reconstruction's or FSR's light on the lit pixels (the others keep the primary pass's alpha 0). Upscaled from
-// a smaller size (and always for FSR), every pixel here: lit where the game drew a surface other than grass (what
-// full coverage, the only coverage then, lights; primary_view.hlsl), the game's own light elsewhere.
+// a smaller size (and always for FSR), every pixel here: lit where the game drew a surface (what full coverage, the
+// only coverage then, lights; primary_view.hlsl), grass only with flag 2 (GrassTraced), the game's own light
+// elsewhere.
 void ComposeRayReconstruction(int2 p, bool upscaled)
 {
     if (upscaled)
     {
         float viewZ = ViewZ[p];
         bool grass = abs(NormalRoughness[p].w - 1.0 / 3) < 0.1;  // pack_gbuffer.hlsl
-        Output[p] = viewZ > 0 && !grass ? float4(RrOutput[p].rgb, 1) : float4(0, 0, 0, 0);
+        bool lit = viewZ > 0 && (!grass || (Flags & 2) != 0);
+        Output[p] = lit ? float4(RrOutput[p].rgb, 1) : float4(0, 0, 0, 0);
     }
     else if (RrColor[p].a > 0)
         Output[p] = float4(RrOutput[p].rgb, 1);

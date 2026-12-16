@@ -92,10 +92,10 @@ static_assert(sizeof(GeometryRecord) == 32);
 struct MaterialRecord {
     std::uint32_t textures[4];  // descriptor slots: ColorMetal, NormalGloss, Extensions, Alphamask
     std::uint32_t flags;        // kMaterial*
-    std::uint32_t padding[3];
+    std::uint32_t padding[3];   // glass (kMaterialGlass): the gloss added, the reflectivity, the fresnel (float bits)
 };
 
-// primary_view.hlsl VoxelMaterial.
+// scene_common.hlsli VoxelMaterial.
 struct VoxelMaterialRecord {
     float distanceAndScale[4];
     float far1[4];
@@ -103,8 +103,9 @@ struct VoxelMaterialRecord {
     float far3[4];
     float colorFar3[4];
     std::uint32_t textures[20];  // descriptor slots, 18 used (RtVoxelMaterial::textures order)
+    float foliage[4];            // the grass on it: card width, height, density (RtVoxelMaterial)
 };
-static_assert(sizeof(VoxelMaterialRecord) == 160);
+static_assert(sizeof(VoxelMaterialRecord) == 176);
 static_assert(sizeof(MaterialRecord) == 32);
 
 constexpr std::uint32_t kMaxMaterials = 1u << 16;
@@ -244,6 +245,7 @@ struct Mesh {
     std::vector<RtMeshPart> parts;
     std::vector<std::uint32_t> partSource;  // each part's index in the description
     bool doubleSided = false;  // a part is drawn without back-face culling: instances never cull
+    bool glass = false;        // a part is glass (kPartGlass): the main view's instances get kMaskGlass
     bool bones = false;        // kMeshBones
     std::uint32_t base = 0;    // a variant (SceneCreateVariant): the mesh whose geometry and BLAS it uses
     ComPtr<ID3D11Buffer> vb0;  // held until the upload
@@ -602,6 +604,9 @@ struct State {
     struct Material {
         std::array<std::uint32_t, 4> textures{UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
         std::uint32_t flags = 0;
+        float glossAdd = 0.0f;      // glass (kMaterialGlass): RtMaterialDesc
+        float reflectivity = 0.0f;
+        float fresnel = 0.0f;
     };
     std::vector<Material> materials;  // 0: every slot at the game's default
     std::unordered_map<std::wstring, std::uint32_t> materialsByKey;
@@ -1303,6 +1308,7 @@ void PublishVariants() {
         }
         variant->kind = base->kind;
         variant->bones = base->bones;
+        variant->glass = base->glass;
         variant->positionFormat = base->positionFormat;
         variant->vertexStride = base->vertexStride;
         variant->vertexCount = base->vertexCount;
@@ -1720,6 +1726,13 @@ std::uint32_t InstanceFlags(const Mesh& mesh) {
            (mesh.doubleSided ? D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE : 0u);
 }
 
+// An instance's TLAS mask: the managed side's (kMaskPrimary, kMaskShadow), and kMaskGlass where the main view draws a
+// mesh with glass, so that the search for glass in front of each pixel (primary_view.hlsl GlassReflection) visits
+// only those instances.
+std::uint32_t InstanceMask(const std::uint32_t mask, const Mesh& mesh) {
+    return (mesh.glass && (mask & kMaskPrimary) != 0 ? mask | kMaskGlass : mask) & 0xFFu;
+}
+
 // The material table, written again whenever a texture became resident (its
 // descriptor slot replaces the fallback's) or materials were added.
 void UploadMaterials(ID3D12GraphicsCommandList4* list, Upload& upload) {
@@ -1742,6 +1755,9 @@ void UploadMaterials(ID3D12GraphicsCommandList4* list, Upload& upload) {
                                                           : static_cast<std::uint32_t>(kFallbacks[slot]);
         }
         record.flags = s.materials[i].flags;
+        std::memcpy(&record.padding[0], &s.materials[i].glossAdd, sizeof(float));      // scene_common.hlsli GlassGlossAdd
+        std::memcpy(&record.padding[1], &s.materials[i].reflectivity, sizeof(float));
+        std::memcpy(&record.padding[2], &s.materials[i].fresnel, sizeof(float));
         std::memcpy(upload.cpu + offset + i * sizeof(MaterialRecord), &record, sizeof(record));
     }
     Transition(list, s.materialsBuffer.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -1787,6 +1803,7 @@ void UploadVoxelMaterials(ID3D12GraphicsCommandList4* list, Upload& upload) {
             record.textures[t] = texture != UINT32_MAX ? TextureDescriptor(texture)
                                                        : static_cast<std::uint32_t>(kFallbacks[t / 6]);
         }
+        std::memcpy(record.foliage, m.constants.foliage, sizeof(record.foliage));
         std::memcpy(upload.cpu + offset + static_cast<UINT64>(i) * sizeof(VoxelMaterialRecord), &record,
                     sizeof(record));
     }
@@ -1912,7 +1929,7 @@ SceneFrame BuildTopLevel(ID3D12GraphicsCommandList4* list, Upload& upload, const
             D3D12_RAYTRACING_INSTANCE_DESC desc{};
             CameraRelativeRows(instance.rotation, instance.translation, camera, desc.Transform);
             desc.InstanceID = skin != nullptr ? skin->firstRecord : mesh->firstRecord;
-            desc.InstanceMask = instance.mask & 0xFFu;
+            desc.InstanceMask = InstanceMask(instance.mask, *geometry);
             desc.InstanceContributionToHitGroupIndex = (instance.flags & kInstanceHiddenParts) != 0 ? 1u : 0u;
             desc.Flags = InstanceFlags(*geometry);
             desc.AccelerationStructure = skin != nullptr ? skin->blas : geometry->blas;
@@ -1999,7 +2016,7 @@ SceneFrame BuildTopLevel(ID3D12GraphicsCommandList4* list, Upload& upload, const
             gpu.blockCount = std::min(bucket.count, instancing->count - bucket.start);
             gpu.stride = instancing->stride;
             gpu.outputOffset = blockCount;
-            gpu.instanceIdMask = mesh->firstRecord | ((bucket.mask & 0xFFu) << 24);
+            gpu.instanceIdMask = mesh->firstRecord | (InstanceMask(bucket.mask, *geometry) << 24);
             gpu.blas = geometry->blas;
             gpu.flags = InstanceFlags(*geometry) << 24;
             std::memcpy(upload.cpu + bucketsOffset + static_cast<UINT64>(bucketCount) * sizeof(gpu), &gpu,
@@ -2554,6 +2571,7 @@ std::uint32_t SceneCreateMesh(const RtMeshDesc& desc) {
             mesh.parts.push_back(part);
             mesh.partSource.push_back(i);
             mesh.doubleSided = mesh.doubleSided || (part.flags & kPartDoubleSided) != 0;
+            mesh.glass = mesh.glass || (part.flags & kPartGlass) != 0;
         }
     }
     if (mesh.parts.empty()) {
@@ -2592,6 +2610,9 @@ std::uint32_t SceneCreateMaterial(const RtMaterialDesc& desc) {
         return 0;
     }
     std::wstring key = std::to_wstring(desc.flags);
+    if ((desc.flags & kMaterialGlass) != 0) {
+        key += Format(L"#glass %g %g %g", desc.glossAdd, desc.reflectivity, desc.fresnel);
+    }
     for (int slot = 0; slot < 4; ++slot) {
         key += L'|';
         if (desc.rendered[slot] != nullptr) {
@@ -2616,6 +2637,9 @@ std::uint32_t SceneCreateMaterial(const RtMaterialDesc& desc) {
                                                TextureFallback::extensions, TextureFallback::white};
     State::Material material;
     material.flags = desc.flags;
+    material.glossAdd = desc.glossAdd;
+    material.reflectivity = desc.reflectivity;
+    material.fresnel = desc.fresnel;
     for (int slot = 0; slot < 4; ++slot) {
         if (desc.rendered[slot] != nullptr) {
             material.textures[slot] =
@@ -2684,6 +2708,7 @@ std::uint32_t SceneCreateVariant(const std::uint32_t handle, const std::uint32_t
     variant.parts = base->parts;
     variant.partSource = base->partSource;
     variant.doubleSided = base->doubleSided;
+    variant.glass = base->glass;
     for (std::size_t p = 0; p < variant.parts.size(); ++p) {
         const std::uint32_t source = variant.partSource[p];
         variant.parts[p].material = source < count && materials[source] < s.materials.size() ? materials[source] : 0;
@@ -2757,11 +2782,14 @@ void SceneSetVoxelMaterials(const RtVoxelMaterial* materials, const std::uint32_
         for (std::size_t t = 0; t < table[i].textures.size(); ++t) {
             const wchar_t* path = materials[i].textures[t];
             const bool used = materials[i].colorFar3[3] != 0.0f && path != nullptr && path[0] != L'\0';
-            // ColorMetal and Extensions are viewed as sRGB, as the game views them (textures.cpp).
+            // ColorMetal and Extensions are viewed as sRGB, as the game views them (textures.cpp); their detail
+            // follows the game's voxel texture quality.
             table[i].textures[t] =
-                used ? TextureRequest(path, t / 6 != 1, t / 6 == 0 ? TextureFallback::black
-                                                        : t / 6 == 1 ? TextureFallback::normal
-                                                                     : TextureFallback::extensions)
+                used ? TextureRequest(path, t / 6 != 1,
+                                      t / 6 == 0   ? TextureFallback::black
+                                      : t / 6 == 1 ? TextureFallback::normal
+                                                   : TextureFallback::extensions,
+                                      true)
                      : UINT32_MAX;
             textures += used ? 1 : 0;
         }

@@ -34,8 +34,12 @@ constexpr std::uint32_t kPartDecalPremultiplied = 16u;
 // A cutout decal (the game's STATIC_DECAL_CUTOUT; also kPartAlphaMasked): solid for the camera's rays only, as it
 // lies on its surface (no slivers of shadow, no alpha tests in the bounces).
 constexpr std::uint32_t kPartDecalCutout = 32u;
+// Glass (the game's GLASS technique, drawn by its transparent pass): every ray passes it, as light passes glass; the
+// camera's rays look for it in front of the surface they find, for its reflection (primary_view.hlsl GlassReflection),
+// with its transparent material (kMaterialGlass).
+constexpr std::uint32_t kPartGlass = 64u;
 // The parts the rays test instead of taking as solid.
-constexpr std::uint32_t kPartNonOpaque = kPartAlphaMasked | kPartHideable | kPartDecal;
+constexpr std::uint32_t kPartNonOpaque = kPartAlphaMasked | kPartHideable | kPartDecal | kPartGlass;
 // Record flag (bit 17, above the part flags, the kind and bit 16's bones): the record's mesh has decal parts
 // (kPartDecal, kPartDecalCutout). The game draws decals a little nearer than they lie, and many lie exactly on their
 // surface once its half-float positions rounded both alike: where the camera's ray stops on such a mesh, it looks
@@ -51,11 +55,18 @@ struct RtMaterialDesc {
     std::uint32_t flags;           // kMaterial*
     const wchar_t* textures[4];    // ColorMetal, NormalGloss, Extensions (add maps), Alphamask
     void* rendered[4];             // ID3D11Resource* of a game-rendered texture, or null
+    // Glass (kMaterialGlass; the game's MyTransparentMaterial): its reflection's gloss is the NormalGloss texture's
+    // alpha plus glossAdd (GlossTextureAdd); its reflection's share in the game's glass shader is (Schlick's term x
+    // fresnel + reflectivity) / 2 (Reflectivity, Fresnel).
+    float glossAdd;
+    float reflectivity;
+    float fresnel;
 };
-static_assert(sizeof(RtMaterialDesc) == 72);
+static_assert(sizeof(RtMaterialDesc) == 88);
 
 constexpr std::uint32_t kMaterialAlphaMasked = 1u;
 constexpr std::uint32_t kMaterialMetalnessColorable = 2u;  // paint also on metal (METALNESS_COLORABLE)
+constexpr std::uint32_t kMaterialGlass = 4u;               // a glass part's transparent material
 
 enum class PositionFormat : std::uint32_t {
     packedHalf4 = 0,  // half4 whose w scales xyz (PositionPacker, VertexTransformations.hlsli)
@@ -198,6 +209,7 @@ static_assert(sizeof(RtBucket) == 80);
 
 constexpr std::uint32_t kMaskPrimary = 0x01;  // drawn in the main view
 constexpr std::uint32_t kMaskShadow = 0x02;   // casts shadows
+constexpr std::uint32_t kMaskGlass = 0x04;    // drawn in the main view, with glass (scene.cpp InstanceMask)
 
 constexpr std::uint32_t kMaxGeometryPages = 16;  // SRVs in the caller's heap: 15 pages of meshes (256 MB
                                                  // each), then the posed skinned meshes'
@@ -217,8 +229,13 @@ struct RtVoxelMaterial {
     // * 6 + distance (near, far1, far2) * 2 + axis (XZnY, Y); null or empty: the
     // component's default.
     const wchar_t* textures[18];
+    // The grass the game grows on this material (MyVoxelMaterial.Foliage, MaterialFoliage; type 0, grass blades:
+    // the pebbles of type 1 are left out): its cards' width and height (Data.Scale, m), their density
+    // (MaterialFoliage.Density x the GrassDensityFactor setting: cards per square metre on the finest cells; 0: no
+    // grass), unused (primary_view.hlsl GrassLayer).
+    float foliage[4];
 };
-static_assert(sizeof(RtVoxelMaterial) == 224);
+static_assert(sizeof(RtVoxelMaterial) == 240);
 
 constexpr std::uint32_t kMaxVoxelMaterials = 128;  // MAX_VOXEL_MATERIALS of the game's shaders
 

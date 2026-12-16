@@ -83,7 +83,7 @@ int __cdecl RtInitialize(void* d3d11Device, const RtOptions* options) {
         parsed.emissiveIntensity = options->emissiveIntensity;
         parsed.decalLights = options->decalLights != 0;
         parsed.lightTree = options->lightTree != 0;
-        parsed.dlssMode = static_cast<rt::DlssMode>(std::clamp(options->dlssMode, 0, 4));
+        parsed.dlssMode = static_cast<rt::DlssMode>(std::clamp(options->dlssMode, 0, 5));
         parsed.upscaler = static_cast<rt::Upscaler>(std::clamp(options->upscaler, 0, 2));
         parsed.fsrSharpness = std::clamp(options->fsrSharpness, 0.0f, 1.0f);
         parsed.tracePath = options->tracePath != nullptr ? options->tracePath : L"";
@@ -269,7 +269,7 @@ void __cdecl RtSetLightTree(const int on) {
 }
 
 void __cdecl RtSetDlssMode(const int mode) {
-    rt::SetDlssMode(static_cast<rt::DlssMode>(std::clamp(mode, 0, 4)));
+    rt::SetDlssMode(static_cast<rt::DlssMode>(std::clamp(mode, 0, 5)));
 }
 
 void __cdecl RtSetOption(const int option, const float value) {
@@ -312,6 +312,14 @@ int __cdecl RtFsrStatus(wchar_t* text, const int capacity) {
     return status;
 }
 
+void __cdecl RtBindGlass(void* deferredContext, int bind) {
+    try {
+        rt::BindGlass(static_cast<ID3D11DeviceContext*>(deferredContext), bind != 0);
+    } catch (...) {
+        log::Write(log::Level::error, L"RT core: exception while binding the glass reflections.");
+    }
+}
+
 const NativeApi g_api{
     sizeof(NativeApi),
     SE_RTHWACCEL_API_VERSION,
@@ -351,6 +359,7 @@ const NativeApi g_api{
     &RtCaptureHudless,
     &RtFrameGenStatus,
     &RtFsrStatus,
+    &RtBindGlass,
 };
 
 } // namespace

@@ -41,7 +41,8 @@ struct RtOptions {
     // The upscaling mode (rt::DlssMode): 0 DLAA or FSR's native AA (the light
     // traced at the game's resolution), 1 quality, 2 balanced, 3 performance,
     // 4 ultra performance (traced at a smaller size, Ray Reconstruction or FSR
-    // upscaling).
+    // upscaling), 5 auto (quality with FSR; with Ray Reconstruction one of
+    // them by the game's resolution).
     std::int32_t dlssMode;
     // What upscales our filter's light (rt::Upscaler): 0 AMD FSR where
     // available, 1 AMD FSR, 2 none.
@@ -125,7 +126,8 @@ struct NativeApi {
     // statistics window.
     void(__cdecl* rtSetLightTree)(int on);
     // The DLSS mode of Ray Reconstruction (rt::DlssMode: 0 DLAA ... 4 ultra
-    // performance), from the next frame on; starts a fresh statistics window.
+    // performance, 5 auto), from the next frame on; starts a fresh statistics
+    // window.
     void(__cdecl* rtSetDlssMode)(int mode);
     // One of the settings the game's options screen changes while playing
     // (rt::Option: 0 denoiser, 1 character lights, 2 lamp intensity, 3
@@ -153,10 +155,15 @@ struct NativeApi {
     // first frame that would use it), 2 no. `text` (`capacity` characters,
     // ended by a 0) gets the versions it offers, or why not.
     int(__cdecl* rtFsrStatus)(wchar_t* text, int capacity);
+    // Before the game's transparent pass draws glass (bind 1): the traced glass reflections bound on that pass's
+    // context (ID3D11DeviceContext*; the patched glass shader reads them at t24, rt::BindGlass); after it (bind 0)
+    // the slot cleared.
+    void(__cdecl* rtBindGlass)(void* deferredContext, int bind);
 };
 
 // The managed side reads the table by these offsets (NativeApi.cs).
-static_assert(sizeof(NativeApi) == 296);
+static_assert(sizeof(NativeApi) == 304);
+static_assert(offsetof(NativeApi, rtBindGlass) == 296);
 static_assert(offsetof(NativeApi, createHook) == 8);
 static_assert(offsetof(NativeApi, applyQueued) == 16);
 static_assert(offsetof(NativeApi, removeHook) == 24);

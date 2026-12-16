@@ -23,18 +23,28 @@ constexpr int kMaxLoggedFailures = 20;
 // A released mirror of a game texture is freed this many gates later, when no
 // frame in flight samples it any more.
 constexpr std::uint64_t kRetireGates = 8;
+// A file texture replaced by its reload at another quality is freed this many
+// gates later: by then the material tables (scene.cpp UploadMaterials) name
+// the replacement's slot, and no frame in flight samples the old one.
+constexpr std::uint64_t kReplacedGates = 64;
 
 enum class TextureState { queued, loaded, resident, failed };
 
 struct Texture {
     std::wstring path;
     bool srgb = false;
+    bool voxel = false;  // a voxel material's: its detail follows the voxels' quality
     TextureFallback fallback = TextureFallback::white;
     TextureState state = TextureState::queued;
     // Loaded: the file and what its header says.
     std::vector<std::uint8_t> file;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;  // resource format (typeless when an sRGB twin exists)
     DXGI_FORMAT viewFormat = DXGI_FORMAT_UNKNOWN;
+    UINT fileWidth = 0;  // the file's largest mip
+    UINT fileHeight = 0;
+    UINT fileMips = 0;
+    std::size_t fileOffset = 0;  // where the file's largest mip starts
+    // The mips uploaded: the file's from the first the quality keeps on (TakeMips).
     UINT width = 0;
     UINT height = 0;
     UINT mips = 0;
@@ -44,6 +54,9 @@ struct Texture {
     // Resident.
     ComPtr<ID3D12Resource> resource;
     std::uint32_t descriptor = UINT32_MAX;
+    UINT skipped = 0;        // the file's largest mips `resource` leaves out
+    UINT64 gpuBytes = 0;     // `resource`'s video memory
+    bool reloading = false;  // read again for another quality; `resource` serves until its replacement is resident
     // A texture the game renders into (TextureRequestDynamic): the game's
     // texture (a reference of ours) and the shared mirror D3D12 samples.
     bool dynamic = false;
@@ -52,11 +65,16 @@ struct Texture {
     ComPtr<ID3D11Texture2D> mirror11;
 };
 
-struct RetiredMirror {
+// What no frame samples any more from gate `until` on: a released mirror of a
+// game texture, or a file texture replaced by its reload at another quality
+// (whose descriptor slot is then free again).
+struct Retired {
     ComPtr<ID3D11Texture2D> source;
     ComPtr<ID3D11Texture2D> mirror11;
-    ComPtr<ID3D12Resource> mirror12;
-    std::uint64_t gate = 0;
+    ComPtr<ID3D12Resource> resource;
+    std::uint64_t until = 0;
+    std::uint32_t descriptor = UINT32_MAX;  // to free; mirrors keep theirs
+    UINT64 gpuBytes = 0;
 };
 
 struct Stats {
@@ -64,6 +82,8 @@ struct Stats {
     UINT64 resident = 0;
     UINT64 failed = 0;
     UINT64 uploadedBytes = 0;
+    UINT64 reloads = 0;   // resident textures read again for another quality
+    UINT64 replaced = 0;  // and resident again
     UINT64 dynamicCreated = 0;
     UINT64 dynamicReleased = 0;
     UINT64 copies = 0;  // mirror refreshes, summed over the gates
@@ -76,7 +96,6 @@ struct State {
     Devices devices;
     D3D12_CPU_DESCRIPTOR_HANDLE descriptors{};
     UINT descriptorSize = 0;
-    std::uint32_t nextDescriptor = kFallbackCount;
     ComPtr<ID3D12Resource> upload;
     std::uint8_t* uploadMapped = nullptr;
     std::array<ComPtr<ID3D12Resource>, kFallbackCount> fallbacks;
@@ -85,11 +104,16 @@ struct State {
     std::mutex mutex;  // everything below
     std::condition_variable wake;
     bool stopping = false;
+    std::uint32_t nextDescriptor = kFallbackCount;
+    std::vector<std::uint32_t> freeDescriptors;  // given back by replaced textures (Retired)
+    int modelQuality = 2;  // TexturesSetQuality, as MyTextureQuality
+    int voxelQuality = 2;
+    UINT64 residentBytes = 0;  // the file textures' video memory, those waiting to be freed included
     std::vector<Texture> textures;
     std::unordered_map<std::wstring, std::uint32_t> byKey;
     std::unordered_map<ID3D11Resource*, std::uint32_t> dynamicBySource;
     std::vector<std::uint32_t> dynamicIds;  // live mirrors
-    std::vector<RetiredMirror> retired;
+    std::vector<Retired> retired;
     std::uint64_t gates = 0;
     std::deque<std::uint32_t> queue;   // to read
     std::deque<std::uint32_t> loaded;  // to upload
@@ -326,7 +350,46 @@ bool ParseDds(Texture& t, const wchar_t*& error) {
         error = L"is shorter than its mip chain";
         return false;
     }
+    t.fileWidth = t.width;
+    t.fileHeight = t.height;
+    t.fileMips = t.mips;
+    t.fileOffset = t.dataOffset;
     return true;
+}
+
+// The file's largest mips the texture quality (as MyTextureQuality) leaves out
+// of `t`, as the game's MipLevelsToSkip: two at low, one at medium, none at
+// high or on textures 32 texels wide or high or smaller. Fewer where no mip
+// would be left, or where a block-compressed texture's size would not stay a
+// multiple of 4 (D3D12 creates no such texture).
+UINT SkippedMips(const Texture& t, const int quality) {
+    if (t.fileWidth <= 32 || t.fileHeight <= 32) {
+        return 0;
+    }
+    UINT skip = std::min(static_cast<UINT>(2 - std::clamp(quality, 0, 2)), t.fileMips - 1);
+    while (skip > 0 && t.compressed && (((t.fileWidth >> skip) & 3) != 0 || ((t.fileHeight >> skip) & 3) != 0)) {
+        --skip;
+    }
+    return skip;
+}
+
+// Sets the mips `t` uploads to its file's from mip `skip` on (SkippedMips).
+void TakeMips(Texture& t, const UINT skip) {
+    t.width = t.fileWidth;
+    t.height = t.fileHeight;
+    t.dataOffset = t.fileOffset;
+    for (UINT mip = 0; mip < skip; ++mip) {
+        UINT rowBytes = 0;
+        UINT rows = 0;
+        t.dataOffset += MipBytes(t, mip, rowBytes, rows);
+    }
+    t.width = std::max(1u, t.fileWidth >> skip);
+    t.height = std::max(1u, t.fileHeight >> skip);
+    t.mips = t.fileMips - skip;
+}
+
+int Quality(const Texture& t) {
+    return t.voxel ? s.voxelQuality : s.modelQuality;
 }
 
 bool ReadFileBytes(const std::wstring& path, std::vector<std::uint8_t>& bytes) {
@@ -347,10 +410,20 @@ bool ReadFileBytes(const std::wstring& path, std::vector<std::uint8_t>& bytes) {
     return ok;
 }
 
-void LogFailure(const Texture& t, const wchar_t* reason) {
+// Under the lock: `t` could not be loaded, or loaded again at another quality,
+// for `reason`. A resident texture keeps the texture it has; any other takes
+// its fallback.
+void Fail(Texture& t, const wchar_t* reason) {
+    const bool kept = t.state == TextureState::resident;
+    t.reloading = false;
+    if (!kept) {
+        t.state = TextureState::failed;
+    }
+    ++s.stats.failed;
     if (s.loggedFailures < kMaxLoggedFailures) {
         ++s.loggedFailures;
-        Error(Format(L"textures: %s %s; its fallback is used.", t.path.c_str(), reason));
+        Error(Format(L"textures: %s %s; %s.", t.path.c_str(), reason,
+                     kept ? L"it keeps the detail it had" : L"its fallback is used"));
     }
 }
 
@@ -378,7 +451,9 @@ void WorkerMain() {
         if (read) {
             t.file = std::move(bytes);
             if (ParseDds(t, error)) {
-                t.state = TextureState::loaded;
+                if (t.state != TextureState::resident) {  // a reload stays resident until it is replaced
+                    t.state = TextureState::loaded;
+                }
                 s.pendingBytes += t.file.size();
                 s.loaded.push_back(id);
                 continue;
@@ -386,9 +461,7 @@ void WorkerMain() {
             t.file.clear();
             t.file.shrink_to_fit();
         }
-        t.state = TextureState::failed;
-        ++s.stats.failed;
-        LogFailure(t, error);
+        Fail(t, error);
     }
 }
 
@@ -480,6 +553,24 @@ std::wstring Key(const std::wstring& path, const bool srgb) {
     return key;
 }
 
+// Under the lock: a free descriptor slot, or UINT32_MAX when none is left.
+std::uint32_t TakeDescriptor() {
+    if (!s.freeDescriptors.empty()) {
+        const std::uint32_t slot = s.freeDescriptors.back();
+        s.freeDescriptors.pop_back();
+        return slot;
+    }
+    return s.nextDescriptor < kMaxTextureDescriptors ? s.nextDescriptor++ : UINT32_MAX;
+}
+
+bool DescriptorLeft() {
+    return !s.freeDescriptors.empty() || s.nextDescriptor < kMaxTextureDescriptors;
+}
+
+const wchar_t* QualityName(const int quality) {
+    return quality <= 0 ? L"low" : quality == 1 ? L"medium" : L"high";
+}
+
 } // namespace
 
 bool TexturesInitialize(const Devices& devices, const D3D12_CPU_DESCRIPTOR_HANDLE descriptors,
@@ -535,7 +626,8 @@ void TexturesShutdown() {
     s.wake.notify_all();
 }
 
-std::uint32_t TextureRequest(const std::wstring& path, const bool srgb, const TextureFallback fallback) {
+std::uint32_t TextureRequest(const std::wstring& path, const bool srgb, const TextureFallback fallback,
+                             const bool voxel) {
     if (!s.ready || path.empty()) {
         return UINT32_MAX;
     }
@@ -551,6 +643,7 @@ std::uint32_t TextureRequest(const std::wstring& path, const bool srgb, const Te
         Texture t;
         t.path = path;
         t.srgb = srgb;
+        t.voxel = voxel;
         t.fallback = fallback;
         s.textures.push_back(std::move(t));
         s.byKey.emplace(key, id);
@@ -618,8 +711,8 @@ std::uint32_t TextureRequestDynamic(ID3D11Resource* resource, const TextureFallb
     t.format = sourceDesc.Format;
     t.viewFormat = MirrorViewFormat(sourceDesc.Format);
     t.mips = 1;
-    if (SUCCEEDED(hr) && s.nextDescriptor < kMaxTextureDescriptors) {
-        t.descriptor = s.nextDescriptor++;
+    if (SUCCEEDED(hr) && DescriptorLeft()) {
+        t.descriptor = TakeDescriptor();
         WriteDescriptor(t.descriptor, mirror12.Get(), t.viewFormat, 1);
         t.resource = std::move(mirror12);
         t.state = TextureState::resident;
@@ -648,14 +741,26 @@ void TexturesCopyIn(ID3D11DeviceContext* immediate) {
     std::lock_guard lock(s.mutex);
     ++s.gates;
     ++s.stats.gates;
-    std::erase_if(s.retired, [](const RetiredMirror& r) { return r.gate + kRetireGates <= s.gates; });
+    for (std::size_t i = 0; i < s.retired.size();) {
+        if (s.retired[i].until > s.gates) {
+            ++i;
+            continue;
+        }
+        if (s.retired[i].descriptor != UINT32_MAX) {
+            s.freeDescriptors.push_back(s.retired[i].descriptor);
+        }
+        s.residentBytes -= s.retired[i].gpuBytes;
+        s.retired[i] = std::move(s.retired.back());
+        s.retired.pop_back();
+    }
     bool released = false;
     for (std::size_t i = 0; i < s.dynamicIds.size();) {
         Texture& t = s.textures[s.dynamicIds[i]];
         // Only our reference left: the game has released its texture.
         t.source->AddRef();
         if (t.source->Release() <= 1) {
-            s.retired.push_back({std::move(t.source), std::move(t.mirror11), std::move(t.resource), s.gates});
+            s.retired.push_back({std::move(t.source), std::move(t.mirror11), std::move(t.resource),
+                                 s.gates + kRetireGates});
             s.dynamicBySource.erase(t.sourceKey);
             t.state = TextureState::failed;  // the fallback from now on
             s.dynamicIds[i] = s.dynamicIds.back();
@@ -718,9 +823,12 @@ void TexturesRecord(ID3D12GraphicsCommandList4* list, const std::size_t slot) {
     }
     std::unique_lock lock(s.mutex);
     bool freed = false;
-    while (!s.loaded.empty() && s.nextDescriptor < kMaxTextureDescriptors) {
+    while (!s.loaded.empty() && DescriptorLeft()) {
         const std::uint32_t id = s.loaded.front();
         Texture& t = s.textures[id];
+        // The quality now, which may have changed since the texture was requested or read.
+        const UINT skip = SkippedMips(t, Quality(t));
+        TakeMips(t, skip);
         const D3D12_RESOURCE_DESC desc = TextureDesc(t.format, t.width, t.height, t.mips);
         D3D12_HEAP_PROPERTIES heap{};
         heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -728,17 +836,13 @@ void TexturesRecord(ID3D12GraphicsCommandList4* list, const std::size_t slot) {
         if (FAILED(s.devices.d3d12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
                                                             D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                                             IID_PPV_ARGS(&resource)))) {
-            t.state = TextureState::failed;
-            ++s.stats.failed;
-            LogFailure(t, L"could not be created on the GPU");
+            Fail(t, L"could not be created on the GPU");
         } else {
             const UINT64 offset = AlignUp(used, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
             const UINT64 bytes = RecordUpload(list, t, resource.Get(), base + offset, kUploadBytesPerSlot - offset);
             if (bytes == 0) {
                 if (used == 0) {
-                    t.state = TextureState::failed;  // larger than a whole gate's upload memory
-                    ++s.stats.failed;
-                    LogFailure(t, L"is larger than one gate's upload memory");
+                    Fail(t, L"is larger than one gate's upload memory");
                 } else {
                     break;  // the next gate
                 }
@@ -746,12 +850,25 @@ void TexturesRecord(ID3D12GraphicsCommandList4* list, const std::size_t slot) {
                 Transition(list, resource.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                t.descriptor = s.nextDescriptor++;
-                WriteDescriptor(t.descriptor, resource.Get(), t.viewFormat, t.mips);
+                const std::uint32_t descriptor = TakeDescriptor();
+                WriteDescriptor(descriptor, resource.Get(), t.viewFormat, t.mips);
+                if (t.resource) {
+                    // A reload at another quality: what it replaces serves the frames that name its slot until
+                    // they are done.
+                    s.retired.push_back({nullptr, nullptr, std::move(t.resource), s.gates + kReplacedGates,
+                                         t.descriptor, t.gpuBytes});
+                    ++s.stats.replaced;
+                } else {
+                    ++s.stats.resident;
+                }
+                t.descriptor = descriptor;
                 t.resource = std::move(resource);
+                t.skipped = skip;
+                t.gpuBytes = s.devices.d3d12->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+                s.residentBytes += t.gpuBytes;
+                t.reloading = false;
                 t.state = TextureState::resident;
                 used = offset + bytes;
-                ++s.stats.resident;
                 s.stats.uploadedBytes += bytes;
                 ++s.generation;
             }
@@ -768,17 +885,61 @@ void TexturesRecord(ID3D12GraphicsCommandList4* list, const std::size_t slot) {
     }
 }
 
+void TexturesSetQuality(const int models, const int voxels) {
+    std::size_t reloads = 0;
+    int modelQuality = 0;
+    int voxelQuality = 0;
+    bool changed = false;
+    {
+        std::lock_guard lock(s.mutex);
+        if (models >= 0 && std::clamp(models, 0, 2) != s.modelQuality) {
+            s.modelQuality = std::clamp(models, 0, 2);
+            changed = true;
+        }
+        if (voxels >= 0 && std::clamp(voxels, 0, 2) != s.voxelQuality) {
+            s.voxelQuality = std::clamp(voxels, 0, 2);
+            changed = true;
+        }
+        modelQuality = s.modelQuality;
+        voxelQuality = s.voxelQuality;
+        // Textures not resident yet take the quality when they are uploaded (TexturesRecord), and so do those
+        // being read again already.
+        for (std::uint32_t id = 0; changed && id < s.textures.size(); ++id) {
+            Texture& t = s.textures[id];
+            if (!t.dynamic && t.state == TextureState::resident && !t.reloading &&
+                SkippedMips(t, Quality(t)) != t.skipped) {
+                t.reloading = true;
+                s.queue.push_back(id);
+                ++reloads;
+            }
+        }
+        s.stats.reloads += reloads;
+    }
+    if (reloads != 0) {
+        s.wake.notify_one();
+    }
+    if (changed) {
+        Info(Format(L"textures: quality %s for models, %s for voxels; %zu resident textures read again.",
+                    QualityName(modelQuality), QualityName(voxelQuality), reloads));
+    }
+}
+
 void TexturesReport() {
     if (!s.ready) {
         return;
     }
     std::lock_guard lock(s.mutex);
     const double gates = s.stats.gates != 0 ? static_cast<double>(s.stats.gates) : 1.0;
-    Info(Format(L"textures: %zu known, %u descriptors used; this window %llu requested, %llu resident, %llu "
-                L"failed, %llu MB uploaded; %zu waiting to be read, %zu to be uploaded (%llu MB); game-rendered "
-                L"textures (screens): %zu mirrored, %llu new, %llu released, %.1f copies and %.2f MB per gate.",
-                s.textures.size(), s.nextDescriptor, static_cast<unsigned long long>(s.stats.requested),
+    Info(Format(L"textures: %zu known, %u descriptors used (%zu free again), %llu MB of video memory (quality %s "
+                L"for models, %s for voxels); this window %llu requested, %llu resident, %llu failed, %llu read "
+                L"again for another quality and %llu replaced, %llu MB uploaded; %zu waiting to be read, %zu to be "
+                L"uploaded (%llu MB); game-rendered textures (screens): %zu mirrored, %llu new, %llu released, %.1f "
+                L"copies and %.2f MB per gate.",
+                s.textures.size(), s.nextDescriptor, s.freeDescriptors.size(),
+                static_cast<unsigned long long>(s.residentBytes >> 20), QualityName(s.modelQuality),
+                QualityName(s.voxelQuality), static_cast<unsigned long long>(s.stats.requested),
                 static_cast<unsigned long long>(s.stats.resident), static_cast<unsigned long long>(s.stats.failed),
+                static_cast<unsigned long long>(s.stats.reloads), static_cast<unsigned long long>(s.stats.replaced),
                 static_cast<unsigned long long>(s.stats.uploadedBytes >> 20), s.queue.size(), s.loaded.size(),
                 static_cast<unsigned long long>(s.pendingBytes >> 20), s.dynamicIds.size(),
                 static_cast<unsigned long long>(s.stats.dynamicCreated),

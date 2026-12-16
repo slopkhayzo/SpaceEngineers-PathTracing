@@ -37,6 +37,9 @@ namespace SpaceEngineers.RTHWAccel
         private static FieldInfo s_cameraPositionField;   // MyEnvironmentMatrices.CameraPosition (Vector3D)
         private static FieldInfo[] s_matrixFields;        // ViewAt0, InvViewAt0, Projection, InvProjection, ViewProjectionAt0, InvViewProjectionAt0
         private static PropertyInfo s_resolutionProperty; // MyRender11.ResolutionI
+        private static delegate*<object, object, void> s_transparentModels;
+        private static delegate*<object, object, void> s_transparentBeginDraw;
+        private static delegate*<object, object, void> s_transparentEndDraw;
         private static int s_errorLogged;
 
         public static void Install(Assembly render11)
@@ -85,6 +88,58 @@ namespace SpaceEngineers.RTHWAccel
             });
             Log.Info("Lighting hooks installed (MyGBufferResolver.DoWork, MyLightsRendering.Render, " +
                      "RenderDirectionalEnvironmentLight, gate).");
+        }
+
+        // The game's glass (MyTransparentModelRenderer.Render records the main view's glass models with
+        // MyTransparentModelPass on the transparent pass's context `rc`; 489 bytes of IL, out of line): the traced
+        // glass reflections bound for the patched glass shader (ShaderPatch.Glass) around it, the slot cleared again
+        // after it. The pass binds nothing at t24 and clears no state. On its own: without it glass keeps the game's
+        // reflections and everything else works.
+        public static void InstallGlass(Assembly render11)
+        {
+            Type renderer = GameReflection.Type(render11, "VRageRender.MyTransparentModelRenderer");
+            Type renderContext = GameReflection.Type(render11, "VRage.Render11.RenderContext.MyRenderContext");
+            Type cullResult = GameReflection.Type(render11, "VRageRender.MyRenderCullResultFlat");
+            MethodInfo render = GameReflection.Method(renderer, "Render", renderContext,
+                typeof(Func<,,>).MakeGenericType(cullResult, typeof(double), typeof(bool)));
+            s_deviceContextField = s_deviceContextField ?? GameReflection.Field(renderContext, "m_deviceContext");
+            RenderThread.Run(() =>
+            {
+                using (var hooks = new HookTransaction())
+                {
+                    s_transparentModels = (delegate*<object, object, void>)hooks.Install(render,
+                        Own(nameof(TransparentModelsDetour)));
+                    hooks.Commit();
+                }
+            });
+            Log.Info("Glass hook installed (MyTransparentModelRenderer.Render).");
+
+            // GeometryStage2's glass (windows and other blocks drawn as models: their LODs' transparent parts) is drawn
+            // by MyTransparentRenderPass on the contexts it records on: bound once its BeginDraw has set the pass's own
+            // resources, cleared in its EndDraw. Both are virtual calls from the abstract MyRenderPass, never inlined.
+            try
+            {
+                Type stage2 = GameReflection.Type(render11, "VRage.Render11.GeometryStage2.RenderPass.MyTransparentRenderPass");
+                MethodInfo beginDraw = GameReflection.Method(stage2, "BeginDraw", renderContext);
+                MethodInfo endDraw = GameReflection.Method(stage2, "EndDraw", renderContext);
+                RenderThread.Run(() =>
+                {
+                    using (var hooks = new HookTransaction())
+                    {
+                        s_transparentBeginDraw = (delegate*<object, object, void>)hooks.Install(beginDraw,
+                            Own(nameof(TransparentBeginDrawDetour)));
+                        s_transparentEndDraw = (delegate*<object, object, void>)hooks.Install(endDraw,
+                            Own(nameof(TransparentEndDrawDetour)));
+                        hooks.Commit();
+                    }
+                });
+                Log.Info("Glass hooks installed (GeometryStage2 MyTransparentRenderPass.BeginDraw, EndDraw).");
+            }
+            catch (Exception exception)
+            {
+                Log.Error("The hooks on GeometryStage2's glass could not be installed; windows keep the game's reflections",
+                    exception);
+            }
         }
 
         private static MethodInfo Own(string name) =>
@@ -219,6 +274,61 @@ namespace SpaceEngineers.RTHWAccel
             s_renderDirectional(renderContext, postProcessedShadows, ambientOcclusion);
             if (context != IntPtr.Zero)
                 NativeApi.RtSunPassRecorded(context);
+        }
+
+        // Recording thread (the transparent pass's context): the glass models drawn with the traced reflections bound,
+        // the slot cleared before anything else draws on the context.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void TransparentModelsDetour(object renderContext, object handleTransparentDepth)
+        {
+            IntPtr context = IntPtr.Zero;
+            try
+            {
+                context = NativeContext(renderContext);
+                if (context != IntPtr.Zero)
+                    NativeApi.RtBindGlass(context, true);
+            }
+            catch (Exception exception)
+            {
+                LogOnce("binding the glass reflections failed", exception);
+            }
+            s_transparentModels(renderContext, handleTransparentDepth);
+            if (context != IntPtr.Zero)
+                NativeApi.RtBindGlass(context, false);
+        }
+
+        // Recording thread (a context GeometryStage2's transparent pass records on): after the pass's own bindings.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void TransparentBeginDrawDetour(object pass, object renderContext)
+        {
+            s_transparentBeginDraw(pass, renderContext);
+            try
+            {
+                IntPtr context = NativeContext(renderContext);
+                if (context != IntPtr.Zero)
+                    NativeApi.RtBindGlass(context, true);
+            }
+            catch (Exception exception)
+            {
+                LogOnce("binding the glass reflections for GeometryStage2 failed", exception);
+            }
+        }
+
+        // Recording thread: GeometryStage2's glass drawn on the context; the slot cleared.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void TransparentEndDrawDetour(object pass, object renderContext)
+        {
+            try
+            {
+                IntPtr context = NativeContext(renderContext);
+                if (context != IntPtr.Zero)
+                    NativeApi.RtBindGlass(context, false);
+            }
+            catch (Exception exception)
+            {
+                LogOnce("clearing the glass reflections' slot for GeometryStage2 failed", exception);
+            }
+            s_transparentEndDraw(pass, renderContext);
         }
     }
 }

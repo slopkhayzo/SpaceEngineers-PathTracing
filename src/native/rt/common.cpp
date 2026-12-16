@@ -25,7 +25,8 @@ void Error(const std::wstring& text) {
 }
 
 ComPtr<ID3D12Resource> CreateBuffer(ID3D12Device* device, const UINT64 size, const D3D12_HEAP_TYPE type,
-                                    const D3D12_RESOURCE_FLAGS flags, const D3D12_RESOURCE_STATES state) {
+                                    const D3D12_RESOURCE_FLAGS flags, const D3D12_RESOURCE_STATES state,
+                                    HRESULT* result) {
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = type;
     D3D12_RESOURCE_DESC desc{};
@@ -38,8 +39,12 @@ ComPtr<ID3D12Resource> CreateBuffer(ID3D12Device* device, const UINT64 size, con
     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     desc.Flags = flags;
     ComPtr<ID3D12Resource> resource;
-    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
-                                               IID_PPV_ARGS(&resource)))) {
+    const HRESULT hr =
+        device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&resource));
+    if (result != nullptr) {
+        *result = hr;
+    }
+    if (FAILED(hr)) {
         return nullptr;
     }
     return resource;

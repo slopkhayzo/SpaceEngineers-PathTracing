@@ -42,6 +42,24 @@ StructuredBuffer<float4> InstanceData : register(t7);
 // (MyRenderProxy.UpdateColorEmissivity: status lights, screens, lights switched
 // off): xyz the color multiplier, w the emissivity (scene.cpp BuildTopLevel).
 StructuredBuffer<float4> PartOverrides : register(t14);
+
+// An entry of the game's voxel material table (scene.cpp VoxelMaterialRecord;
+// TriplanarMaterialConstants' StandardTiling and color_far3), with the grass
+// the game grows on it (MaterialFoliage).
+struct VoxelMaterial
+{
+    float4 DistanceAndScale;  // initial scale, initial distance, scale multiplier, distance multiplier
+    float4 Far1;              // scale, distance (0: off), texture index; TilingScale
+    float4 Far2;              // scale, distance, texture index
+    float4 Far3;              // scale, distance, texture index
+    float4 ColorFar3;         // the color beyond the far textures
+    uint4 Textures[5];        // descriptor slots: component (cm, ng, ext) * 6 + distance * 2 + axis (XZnY, Y)
+    // The grass the game grows on it (MaterialFoliage, blades only): the cards' width and height (m), their density
+    // (cards per square metre, the GrassDensityFactor setting in; 0: no grass). primary_view.hlsl GrassLayer.
+    float4 Foliage;
+};
+StructuredBuffer<VoxelMaterial> VoxelMaterials : register(t8);
+
 ByteAddressBuffer Pages[16] : register(t0, space1);
 Texture2D<float4> Textures[16384] : register(t0, space2);
 SamplerState LinearWrap : register(s0);
@@ -96,6 +114,18 @@ cbuffer Primary : register(b0)
     uint UpscaleInputs;
     float ProjM33;  // the game's projection: depth = ProjM43 / z - ProjM33 (1 at the near plane, 0 at infinity)
     float ProjM43;
+    // 1 where grass takes the traced light ([RayTracing] Grass): the lit views light its pixels (the game's foliage
+    // pass draws them, G-buffer coverage 0) at the surface the G-buffer holds (primary_view.hlsl GrassMaterial).
+    uint GrassTraced;
+    // Diagnostics ([Debug] SkipRays): parts of the lit view's work left out, to time them (primary_view.hlsl kSkip*).
+    uint SkipRays;
+    // 1 where grass shades itself and the ground under it ([RayTracing] GrassShadows; primary_view.hlsl GrassLayer).
+    uint GrassShade;
+    // 1 where glass reflects the traced scene ([RayTracing] GlassReflections; primary_view.hlsl GlassReflection).
+    uint GlassTraced;
+    // The quality level of the lit views' light ([RayTracing] TracingQuality): 0 high, 1 medium, 2 low
+    // (primary_view.hlsl QualityLevel).
+    uint TraceQuality;
 };
 
 // The game's own frame constants (MyCommon.FrameConstantsData), as its shaders read them.
@@ -143,6 +173,10 @@ static const uint kPartDecalPremultiplied = 16;
 static const uint kPartDecalCutout = 32;
 // Record flag: the record's mesh has decal parts (scene.h kRecordMeshDecals; TraceClosestDecals).
 static const uint kRecordMeshDecals = 1u << 17;
+// Glass (scene.h kPartGlass): every ray passes it, as light passes glass; the camera's rays look for it in front of
+// what they find, for its reflection (primary_view.hlsl GlassReflection). Seen from both sides: kPartGlassTwoSided.
+static const uint kPartGlass = 64;
+static const uint kPartGlassTwoSided = 128;
 
 bool IsDecal(GeometryRecord r) { return (r.Flags & kPartDecal) != 0; }
 
@@ -297,8 +331,8 @@ bool AlphaSolid(uint instanceIndex, uint instanceId, uint geometryIndex, uint pr
                 float coneWidth, bool hiddenParts, bool cameraRay = false)
 {
     GeometryRecord record = Records[instanceId + geometryIndex];
-    if (IsDecal(record) || (!cameraRay && (record.Flags & kPartDecalCutout) != 0))
-        return false;  // a layer over a surface (cutout decals: but for the camera's rays), not in a ray's way
+    if (IsDecal(record) || (!cameraRay && (record.Flags & kPartDecalCutout) != 0) || (record.Flags & kPartGlass) != 0)
+        return false;  // a layer over a surface (cutout decals: but for the camera's rays), glass: not in a ray's way
     if (hiddenParts && PartOverride(InstanceData[instanceIndex * 2 + 1], geometryIndex).a < 0)
         return false;
     MaterialRecord material = Materials[record.Material];

@@ -68,6 +68,9 @@ enum class DlssMode : int {
     balanced = 2,          // about 58 %
     performance = 3,       // 50 %
     ultraPerformance = 4,  // about 33 %
+    automatic = 5,         // ResolveUpscaleMode: quality with FSR; with Ray Reconstruction by the game's height,
+                           // quality up to 1200 lines (1080p, 1200p), balanced up to 1600 (1440p), performance up to
+                           // 2880 (4K, 5K), ultra performance above
 };
 
 // What upscales the light our filter denoised (Ray Reconstruction upscales by itself).
@@ -110,6 +113,10 @@ void SetFrame(const RtFrame& frame);
 // Before the sun/ambient draw is recorded on its deferred context: binds the
 // RT result textures (MyLightsRendering.RenderDirectionalEnvironmentLight).
 void BindLighting(ID3D11DeviceContext* context);
+// Recording thread, before the game's transparent pass draws glass (on its context `context`, `bind`): the traced
+// glass reflections bound where the patched glass shader reads them (t24), while a lit view traces them; after the
+// pass (not `bind`) the slot cleared.
+void BindGlass(ID3D11DeviceContext* context, bool bind);
 
 // After it was recorded: notes the G-buffer views and the lit HDR target the
 // draw used (sizes the shared textures), and logs all bindings once.
@@ -148,7 +155,20 @@ enum class Option : int {
     upscaler = 9,           // value: Upscaler
     fsrSharpness = 10,      // 0 (off) to 1: FSR's sharpening
     fsrDebugView = 11,      // diagnostics: FSR's debug view in the output (1) or not (0)
-    last = fsrDebugView,
+    grass = 12,             // 0 or 1: grass takes the traced light (its pixels, at the G-buffer's surface)
+    skipRays = 13,          // diagnostics: bits of the lit view's work left out (primary_view.hlsl kSkip*), to time them
+    grassShadows = 14,      // 0 or 1: grass shades itself and the ground under it (primary_view.hlsl GrassLayer)
+    glassReflections = 15,  // 0 or 1: glass reflects the traced scene (primary_view.hlsl GlassReflection, BindGlass)
+    tracingQuality = 16,    // 0 high, 1 medium, 2 low: what the lit views spend per pixel (primary_view.hlsl QualityLevel)
+    textureQuality = 17,    // the traced textures' detail, as the game's MyTextureQuality: 0 low (the two largest mips
+                            // left out), 1 medium (the largest), 2 high (all); voxels' below (textures.h)
+    voxelTextureQuality = 18,
+    traceVariant = 19,      // diagnostics: the traced pass's shader for the lit views: 0 the lean one where nothing reads
+                            // what it leaves out (Diagnostics off, no probes: the default), 1 the full one, 2 the lean
+                            // one (the lit views' statistics then missing; primary_view.hlsl SERT_LEAN)
+    lightGridFill = 20,     // diagnostics: the light grid's fine cells filled: 0 those the points take and around them
+                            // (with the light tree; the default), 1 all of them (the old way; emissive_lights.hlsl 22)
+    last = lightGridFill,
 };
 // Any thread. One of the settings above, from the next frame on; starts a fresh statistics window.
 void SetOption(Option option, float value);

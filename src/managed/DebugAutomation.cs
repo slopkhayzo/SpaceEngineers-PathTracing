@@ -44,12 +44,20 @@ namespace SpaceEngineers.RTHWAccel
                         BringToFront();
                     if (settings.SeatInCockpit)
                         SeatInCockpit();
+                    if (settings.GlassView)
+                        ViewTheNearestWindow();
                     if (settings.FreeCamera && settings.AutoQuitSeconds > 0)
                     {
                         CheckFreeCamera(settings);
                         if (settings.TracingToggleKey != 0)
                             CheckTracingToggle(settings);
                     }
+                    if (settings.RayCostSequence)
+                        RayCostSequence(settings);
+                    if (settings.QualitySequence)
+                        QualitySequence(settings);
+                    if (settings.OptimizationSequence)
+                        OptimizationSequence(settings);
                     if (settings.InspectorSequence)
                         InspectorSequence(settings);
                     if (settings.TestDecals)
@@ -87,6 +95,158 @@ namespace SpaceEngineers.RTHWAccel
             {
                 Log.Error("Debug automation failed", exception);
             }
+        }
+
+        // [Debug] RayCostSequence: from the world's camera, the lit view in replace mode with each part of its work
+        // left out in turn (SkipRays bits, primary_view.hlsl kSkip*: also the old ways of shading the bounces' voxel
+        // hits and rough surfaces' reflections, for the A/B), then glass with the game's own reflections, grass with
+        // the game's own light, the material view (the camera's rays and their materials alone) and the game's frame.
+        // Each window logs its traced pass's time ("the traced pass", rt_core.cpp Report) and leaves a screenshot.
+        private static void RayCostSequence(Settings settings)
+        {
+            Log.Info("Ray cost: sequence starts.");
+            NativeApi.RtSetDebugView(DebugView.Lit);
+            NativeApi.RtSetGateMode(GateMode.Replace);
+            Thread.Sleep(3000);
+            int[] masks = { 0, 1, 2, 4, 8, 4 | 8, 16, 32, 64, 256, 64 | 256, 128, 0 };
+            string[] names =
+            {
+                "all", "no-sun-shadow", "no-light-sample", "no-diffuse-bounce", "no-specular-bounce", "no-bounces",
+                "no-bounce-light", "no-bounce-material", "full-voxel-bounces", "full-specular-bounces",
+                "old-bounce-shading", "no-grass-layer", "all-again",
+            };
+            for (int i = 0; i < masks.Length; ++i)
+            {
+                Log.Info($"Ray cost: lit view, parts left out {masks[i]} ({names[i]}), for 10 s.");
+                NativeApi.RtSetOption(RtOption.SkipRays, masks[i]);
+                Thread.Sleep(8000);
+                Capture(settings, "raycost-" + names[i]);
+                Thread.Sleep(2000);
+            }
+            NativeApi.RtSetOption(RtOption.SkipRays, settings.SkipRays);
+            Log.Info("Ray cost: glass with the game's own reflections, for 10 s.");
+            NativeApi.RtSetOption(RtOption.GlassReflections, 0);
+            Thread.Sleep(8000);
+            Capture(settings, "raycost-glass-off");
+            Thread.Sleep(2000);
+            NativeApi.RtSetOption(RtOption.GlassReflections, settings.GlassReflections ? 1 : 0);
+            Log.Info("Ray cost: grass with the game's own light, for 10 s.");
+            NativeApi.RtSetOption(RtOption.Grass, 0);
+            Thread.Sleep(8000);
+            Capture(settings, "raycost-grass-off");
+            Thread.Sleep(2000);
+            NativeApi.RtSetOption(RtOption.Grass, settings.Grass ? 1 : 0);
+            Log.Info("Ray cost: the material view (the camera's rays alone), for 10 s.");
+            NativeApi.RtSetDebugView(DebugView.Material);
+            Thread.Sleep(8000);
+            Capture(settings, "raycost-material");
+            Thread.Sleep(2000);
+            Log.Info("Ray cost: the game's own frame, for 6 s.");
+            NativeApi.RtSetGateMode(GateMode.Off);
+            Thread.Sleep(4000);
+            Capture(settings, "raycost-game");
+            Thread.Sleep(2000);
+            NativeApi.RtSetDebugView(settings.DebugView);
+            NativeApi.RtSetGateMode(settings.GateMode);
+            Thread.Sleep(1000);
+            Log.Info("Ray cost: sequence done.");
+        }
+
+        // [Debug] QualitySequence: from the world's camera, the lit view in replace mode at each tracing quality
+        // (primary_view.hlsl QualityLevel) with the light traced at full resolution and upscaled (the quality and
+        // performance modes), then the traced textures at each texture quality, read again and replaced
+        // (textures.cpp TexturesSetQuality; the native reports give their video memory and the process's). Each
+        // window logs its traced pass's time and leaves a screenshot.
+        private static void QualitySequence(Settings settings)
+        {
+            Log.Info("Quality: sequence starts.");
+            NativeApi.RtSetDebugView(DebugView.Lit);
+            NativeApi.RtSetGateMode(GateMode.Replace);
+            Thread.Sleep(3000);
+            foreach (DlssMode mode in new[] { DlssMode.Dlaa, DlssMode.Quality, DlssMode.Performance })
+            {
+                NativeApi.RtSetDlssMode(mode);
+                foreach (TracingQuality quality in new[] { TracingQuality.High, TracingQuality.Medium, TracingQuality.Low })
+                {
+                    string name = $"{Settings.DlssModeName(mode)}-{Settings.TracingQualityName(quality)}";
+                    Log.Info($"Quality: lit view, upscaling mode {Settings.DlssModeName(mode)}, tracing quality " +
+                             $"{Settings.TracingQualityName(quality)}, for 10 s.");
+                    NativeApi.RtSetOption(RtOption.TracingQuality, (int)quality);
+                    Thread.Sleep(8000);
+                    Capture(settings, "quality-" + name);
+                    Thread.Sleep(2000);
+                }
+            }
+            NativeApi.RtSetDlssMode(settings.DlssMode);
+            NativeApi.RtSetOption(RtOption.TracingQuality, (int)settings.TracingQuality);
+            int textures = SceneMirror.TextureQualityOverride;
+            foreach (int quality in new[] { 1, 0, 2 })
+            {
+                Log.Info($"Quality: the traced textures at {Settings.TextureQualityName(quality)} detail, for 20 s.");
+                SceneMirror.TextureQualityOverride = quality;
+                NativeApi.RtSetOption(RtOption.TextureQuality, quality);
+                NativeApi.RtSetOption(RtOption.VoxelTextureQuality, quality);
+                Thread.Sleep(18000);
+                Capture(settings, "quality-textures-" + Settings.TextureQualityName(quality));
+                Thread.Sleep(2000);
+            }
+            SceneMirror.TextureQualityOverride = textures;
+            if (textures >= 0)
+            {
+                NativeApi.RtSetOption(RtOption.TextureQuality, textures);
+                NativeApi.RtSetOption(RtOption.VoxelTextureQuality, textures);
+            }
+            NativeApi.RtSetDebugView(settings.DebugView);
+            NativeApi.RtSetGateMode(settings.GateMode);
+            Thread.Sleep(1000);
+            Log.Info("Quality: sequence done.");
+        }
+
+        // [Debug] OptimizationSequence: from the world's camera, the lit view in replace mode natively and at the
+        // performance upscaling mode with the optimizations' A/B: the full traced shader with every light-grid cell
+        // filled (as before them), the lean shader (rt_core.cpp LeanTrace; with Diagnostics on its windows lack the
+        // traced pass's statistics), the grid's cells in use (emissive_lights.hlsl FineCellsPass), both, the first
+        // again (the GPU's drift); then the auto upscaling mode with both. Each window logs its traced pass's and light
+        // list's times and leaves a screenshot.
+        private static void OptimizationSequence(Settings settings)
+        {
+            Log.Info("Optimizations: sequence starts.");
+            NativeApi.RtSetDebugView(DebugView.Lit);
+            NativeApi.RtSetGateMode(GateMode.Replace);
+            Thread.Sleep(3000);
+            int[] variants = { 1, 2, 1, 2, 1 };
+            int[] fills = { 1, 1, 0, 0, 1 };
+            string[] names = { "before", "lean", "grid", "both", "before-again" };
+            foreach (DlssMode mode in new[] { DlssMode.Dlaa, DlssMode.Performance })
+            {
+                NativeApi.RtSetDlssMode(mode);
+                for (int i = 0; i < names.Length; ++i)
+                {
+                    Log.Info($"Optimizations: lit view, upscaling mode {Settings.DlssModeName(mode)}, the " +
+                             $"{(variants[i] == 2 ? "lean" : "full")} traced pass, " +
+                             $"{(fills[i] == 1 ? "every light-grid cell" : "the light-grid cells in use")} " +
+                             $"({names[i]}), for 10 s.");
+                    NativeApi.RtSetOption(RtOption.TraceVariant, variants[i]);
+                    NativeApi.RtSetOption(RtOption.LightGridFill, fills[i]);
+                    Thread.Sleep(8000);
+                    Capture(settings, $"opt-{Settings.DlssModeName(mode)}-{names[i]}");
+                    Thread.Sleep(2000);
+                }
+            }
+            Log.Info("Optimizations: lit view, upscaling mode auto, the lean traced pass, the light-grid cells in use " +
+                     "(auto), for 10 s.");
+            NativeApi.RtSetDlssMode(DlssMode.Auto);
+            NativeApi.RtSetOption(RtOption.TraceVariant, 2);
+            NativeApi.RtSetOption(RtOption.LightGridFill, 0);
+            Thread.Sleep(8000);
+            Capture(settings, "opt-auto");
+            Thread.Sleep(2000);
+            NativeApi.RtSetOption(RtOption.TraceVariant, 0);
+            NativeApi.RtSetDlssMode(settings.DlssMode);
+            NativeApi.RtSetDebugView(settings.DebugView);
+            NativeApi.RtSetGateMode(settings.GateMode);
+            Thread.Sleep(1000);
+            Log.Info("Optimizations: sequence done.");
         }
 
         // Phase 2: the game's own frame and its G-buffer normals, then primary
@@ -675,6 +835,94 @@ namespace SpaceEngineers.RTHWAccel
             }, Plugin.Name, -1, int.MaxValue);
         }
 
+        // [Debug] GlassView: the spectator camera outside the window block nearest the player character (a block whose
+        // subtype names a window), on its open side (the neighbouring cell without a block that faces most away from
+        // its grid's centre), 6 m out, raised and turned 30 degrees aside so that its glass reflects the scene at an
+        // angle, looking at it.
+        private static void ViewTheNearestWindow()
+        {
+            MySandboxGame.Static.Invoke(() =>
+            {
+                MySession session = MySession.Static;
+                MyCharacter character = session?.LocalCharacter;
+                if (character == null)
+                {
+                    Log.Info("Glass view: no player character.");
+                    return;
+                }
+                Vector3D from = character.WorldMatrix.Translation;
+                MyCubeGrid windowGrid = null;
+                Sandbox.Game.Entities.Cube.MySlimBlock windowBlock = null;
+                Vector3D window = Vector3D.Zero;
+                double nearest = double.MaxValue;
+                foreach (var entity in MyEntities.GetEntities())
+                {
+                    if (!(entity is MyCubeGrid grid) || Vector3D.Distance(grid.PositionComp.WorldAABB.Center, from) > 300)
+                        continue;
+                    foreach (Sandbox.Game.Entities.Cube.MySlimBlock block in grid.GetBlocks())
+                    {
+                        if (block.BlockDefinition.Id.SubtypeName.IndexOf("Window", StringComparison.OrdinalIgnoreCase) < 0)
+                            continue;
+                        Vector3 local = (Vector3)(block.Min + block.Max) * 0.5f * grid.GridSize;
+                        Vector3D center = Vector3D.Transform((Vector3D)local, grid.WorldMatrix);
+                        double distance = Vector3D.Distance(center, from);
+                        if (distance < nearest)
+                        {
+                            nearest = distance;
+                            window = center;
+                            windowGrid = grid;
+                            windowBlock = block;
+                        }
+                    }
+                }
+                if (windowGrid == null)
+                {
+                    Log.Info("Glass view: no window block within 300 m.");
+                    return;
+                }
+                // The open side: of the six neighbouring cells beyond the block, those without a block; the one facing
+                // most away from the grid's centre.
+                Vector3D fromCenter = window - windowGrid.PositionComp.WorldAABB.Center;
+                Vector3D outward = Vector3D.Zero;
+                double best = double.MinValue;
+                foreach (Base6Directions.Direction side in Base6Directions.EnumDirections)
+                {
+                    Vector3I step = Base6Directions.GetIntVector(side);
+                    Vector3I cell = windowBlock.Position;
+                    for (int i = 0; i < 4 && windowGrid.GetCubeBlock(cell) == windowBlock; i++)
+                        cell += step;
+                    if (windowGrid.GetCubeBlock(cell) != null)
+                        continue;
+                    Vector3D direction = Vector3D.TransformNormal((Vector3D)(Vector3)step, windowGrid.WorldMatrix);
+                    double score = Vector3D.Dot(direction, fromCenter);
+                    if (score > best)
+                    {
+                        best = score;
+                        outward = direction;
+                    }
+                }
+                if (outward.LengthSquared() < 1e-6)
+                    outward = Vector3D.Normalize(fromCenter);
+                outward.Normalize();
+                Vector3D up = windowGrid.WorldMatrix.Up;
+                if (Math.Abs(Vector3D.Dot(up, outward)) > 0.9)
+                    up = windowGrid.WorldMatrix.Forward;
+                Vector3D aside = Vector3D.Normalize(Vector3D.Cross(up, outward));
+                Vector3D eye = window + Vector3D.Normalize(outward * Math.Cos(Math.PI / 6) + aside * Math.Sin(Math.PI / 6)) * 6.0 +
+                               up * 1.0;
+                session.SetCameraController(MyCameraControllerEnum.Spectator, null, eye);
+                MySpectatorCameraController spectator = MySpectatorCameraController.Static;
+                if (spectator != null)
+                {
+                    spectator.Position = eye;
+                    spectator.SetTarget(window, up);
+                }
+                Log.Info($"Glass view: spectator outside a window of {windowGrid.DisplayName}, {nearest:F0} m from the " +
+                         "player character.");
+            }, Plugin.Name);
+            Thread.Sleep(3000);
+        }
+
         private static volatile bool s_gridMotion;
 
         // The spectator camera `distance` metres in front of the player character, looking at its chest.
@@ -972,8 +1220,8 @@ namespace SpaceEngineers.RTHWAccel
 
         // The game's own screenshot (no HUD), written by its render thread.
         // [Debug] TestMenu: the game's graphics options with their "Path tracing" button, the plugin's screen over them,
-        // the DLSS mode changed through its drop-down (its event applies it as a click would) and back, frame generation
-        // switched; screenshots with the GUI.
+        // the DLSS mode changed through its drop-down (its event applies it as a click would) and back, the tracing
+        // quality likewise, frame generation switched; screenshots with the GUI.
         private static void MenuSequence(Settings settings)
         {
             Sandbox.Graphics.GUI.MyGuiScreenBase options = null;
@@ -1016,6 +1264,15 @@ namespace SpaceEngineers.RTHWAccel
                 CaptureGui(settings, "menu-dlss-performance");
                 Thread.Sleep(1500);
                 OnGameThread(() => screen.DlssModeCombobox.SelectItemByKey((long)before), "the DLSS mode could not be reset");
+                TracingQuality quality = settings.TracingQuality;
+                Thread.Sleep(1500);
+                OnGameThread(() => screen.TracingQualityCombobox.SelectItemByKey((long)TracingQuality.Low),
+                    "the tracing quality could not be selected");
+                Thread.Sleep(4000);
+                CaptureGui(settings, "menu-tracing-low");
+                Thread.Sleep(1500);
+                OnGameThread(() => screen.TracingQualityCombobox.SelectItemByKey((long)quality),
+                    "the tracing quality could not be reset");
                 // Frame generation chosen as a click would: AMD FSR's, then DLSS's (FSR's or Streamline load now
                 // when they did not at the start; the switch between them hands the window from one swap chain to the
                 // other), then back to how it was.

@@ -37,10 +37,29 @@ namespace SpaceEngineers.RTHWAccel
         // Lamps and emitters traced at any distance (the light grid's coarse levels beyond its fine one, filled
         // from the light tree), else 32 m around the camera, beyond which the game's own lamp light takes over.
         public bool LightTree = true;
-        // The upscaling mode ([RayTracing] UpscalingMode; DlssMode before 0.5.0, still read): native (dlaa: the
-        // light traced at the game's resolution), quality, balanced, performance, ultra-performance (traced smaller,
+        // Grass takes the traced light (sun and shadows, sky, bounced light, lamps), else the game's own as before
+        // 0.6.0.
+        public bool Grass = true;
+        // Grass shades itself: the sun, the sky and the lamps reach its lower blades and the ground under it through
+        // the grass in front, as dense as the terrain's foliage grows there (primary_view.hlsl GrassLayer).
+        public bool GrassShadows = true;
+        // Glass reflects the traced scene, sharp on clear windows and blurred on frosted glass, in place of the
+        // game's environment probe (a patched glass shader; the reflections are traced at the render size).
+        public bool GlassReflections = true;
+        // What the lit views spend on each traced pixel ([RayTracing] TracingQuality): high (the full path), medium,
+        // low (fewer light candidates, reflections of rough surfaces from the diffuse bounce, at low that bounce on
+        // half the pixels; primary_view.hlsl QualityLevel). The upscaling mode sets how many pixels are traced.
+        public TracingQuality TracingQuality = TracingQuality.High;
+        // The traced textures' detail ([RayTracing] TextureQuality): -1 (game: the game's Texture quality and Voxel
+        // texture quality, which the plugin follows as they change), else as the game's MyTextureQuality for both:
+        // 0 low (the two largest mips left out), 1 medium (the largest), 2 high.
+        public int TextureQuality = -1;
+        // The upscaling mode ([RayTracing] UpscalingMode; DlssMode before 0.5.0, still read): auto (quality with FSR;
+        // with Ray Reconstruction by the game's resolution: quality at 1080p, balanced at 1440p, performance at 4K;
+        // the default), native (dlaa: the light
+        // traced at the game's resolution), quality, balanced, performance, ultra-performance (traced smaller,
         // upscaled by Ray Reconstruction, or by FSR after our filter).
-        public DlssMode DlssMode = DlssMode.Dlaa;
+        public DlssMode DlssMode = DlssMode.Auto;
         // What upscales the light our filter denoised: auto (AMD FSR where available), fsr, off (Ray Reconstruction
         // upscales by itself).
         public Upscaler Upscaler = Upscaler.Auto;
@@ -65,6 +84,8 @@ namespace SpaceEngineers.RTHWAccel
         public bool InspectorSequence;
         // Before the inspector: the player character sits in the nearest free cockpit (views through a canopy).
         public bool SeatInCockpit;
+        // Before the sequences: the spectator camera outside the nearest window block, looking at its glass.
+        public bool GlassView;
         // After the inspector (if any): bullet holes where the player's view meets a grid, and views of them
         // (DebugAutomation.DecalSequence).
         public bool TestDecals;
@@ -123,6 +144,18 @@ namespace SpaceEngineers.RTHWAccel
         public int TracingToggleKey;
         // Probe pixels for the inspector's material views, "x,y x,y ..." (up to 8).
         public int[] Probes = new int[0];
+        // Parts of the lit view's work left out (bits, primary_view.hlsl kSkip*), to time the rest; 0: none.
+        public int SkipRays;
+        // Once the world is ready: the lit view with each of those parts left out in turn, with timings and
+        // screenshots (DebugAutomation.RayCostSequence).
+        public bool RayCostSequence;
+        // Once the world is ready: the lit view at each tracing quality, natively and upscaled, then at each texture
+        // quality, with timings and screenshots (DebugAutomation.QualitySequence).
+        public bool QualitySequence;
+        // Once the world is ready: the lit view natively and upscaled with the optimizations' A/B (the lean shader,
+        // the light grid's cells in use), then the auto upscaling mode, with timings and screenshots
+        // (DebugAutomation.OptimizationSequence).
+        public bool OptimizationSequence;
 
         public static Settings Load(string path)
         {
@@ -137,6 +170,13 @@ namespace SpaceEngineers.RTHWAccel
             settings.CharacterLights = ReadBool(path, "RayTracing", "CharacterLights", settings.CharacterLights);
             settings.DecalLights = ReadBool(path, "RayTracing", "DecalLights", settings.DecalLights);
             settings.LightTree = ReadBool(path, "RayTracing", "LightTree", settings.LightTree);
+            settings.Grass = ReadBool(path, "RayTracing", "Grass", settings.Grass);
+            settings.GrassShadows = ReadBool(path, "RayTracing", "GrassShadows", settings.GrassShadows);
+            settings.GlassReflections = ReadBool(path, "RayTracing", "GlassReflections", settings.GlassReflections);
+            settings.TracingQuality = ParseTracingQuality(ReadString(path, "RayTracing", "TracingQuality", ""),
+                                                          settings.TracingQuality);
+            settings.TextureQuality = ParseTextureQuality(ReadString(path, "RayTracing", "TextureQuality", ""),
+                                                          settings.TextureQuality);
             settings.DlssMode = ReadDlssMode(path, "RayTracing", "UpscalingMode",
                                              ReadDlssMode(path, "RayTracing", "DlssMode", settings.DlssMode));
             settings.Upscaler = ReadUpscaler(path, "RayTracing", "Upscaler", settings.Upscaler);
@@ -152,6 +192,7 @@ namespace SpaceEngineers.RTHWAccel
             settings.CapturePath = ReadString(path, "Debug", "CapturePath", settings.CapturePath);
             settings.InspectorSequence = ReadBool(path, "Debug", "InspectorSequence", settings.InspectorSequence);
             settings.SeatInCockpit = ReadBool(path, "Debug", "SeatInCockpit", settings.SeatInCockpit);
+            settings.GlassView = ReadBool(path, "Debug", "GlassView", settings.GlassView);
             settings.TestDecals = ReadBool(path, "Debug", "TestDecals", settings.TestDecals);
             settings.TestMenu = ReadBool(path, "Debug", "TestMenu", settings.TestMenu);
             settings.LookAtSkins = ReadString(path, "Debug", "LookAtSkins", settings.LookAtSkins);
@@ -183,12 +224,20 @@ namespace SpaceEngineers.RTHWAccel
             settings.TracingToggleKeyName = ReadString(path, "Debug", "TracingToggleKey", "");
             settings.TracingToggleKey = KeyCombo(settings.TracingToggleKeyName);
             settings.Probes = ParsePixels(ReadString(path, "Debug", "Probes", ""));
+            settings.SkipRays = Math.Max(0, Math.Min((int)ReadDouble(path, "Debug", "SkipRays", 0), 65535));
+            settings.RayCostSequence = ReadBool(path, "Debug", "RayCostSequence", settings.RayCostSequence);
+            settings.QualitySequence = ReadBool(path, "Debug", "QualitySequence", settings.QualitySequence);
+            settings.OptimizationSequence = ReadBool(path, "Debug", "OptimizationSequence",
+                                                     settings.OptimizationSequence);
             return settings;
         }
 
         public override string ToString() =>
             $"GateMode={GateMode}, DebugView={DebugView}, Denoiser={Denoiser}, CharacterLights={CharacterLights}, " +
-            $"DecalLights={DecalLights}, LightTree={LightTree}, UpscalingMode={DlssMode}, Upscaler={Upscaler}, " +
+            $"DecalLights={DecalLights}, LightTree={LightTree}, Grass={Grass}, GrassShadows={GrassShadows}, " +
+            $"GlassReflections={GlassReflections}, TracingQuality={TracingQualityName(TracingQuality)}, " +
+            $"TextureQuality={TextureQualityName(TextureQuality)}, " +
+            $"UpscalingMode={DlssMode}, Upscaler={Upscaler}, " +
             $"FsrSharpness={FsrSharpness.ToString(CultureInfo.InvariantCulture)}, " +
             $"LampIntensity={LampIntensity.ToString(CultureInfo.InvariantCulture)}, " +
             $"EmissiveIntensity={EmissiveIntensity.ToString(CultureInfo.InvariantCulture)}, " +
@@ -215,6 +264,10 @@ namespace SpaceEngineers.RTHWAccel
             ok &= Write("FsrSharpness", FsrSharpness.ToString("0.0#", culture));
             ok &= Write("FrameGeneration", FrameGenerationName(FrameGenerationMode));
             ok &= Write("LightTree", LightTree ? "true" : "false");
+            ok &= Write("Grass", Grass ? "true" : "false");
+            ok &= Write("GrassShadows", GrassShadows ? "true" : "false");
+            ok &= Write("GlassReflections", GlassReflections ? "true" : "false");
+            ok &= Write("TracingQuality", TracingQualityName(TracingQuality));
             ok &= Write("CharacterLights", CharacterLights ? "true" : "false");
             ok &= Write("DecalLights", DecalLights ? "true" : "false");
             ok &= Write("LampIntensity", LampIntensity.ToString("0.0#", culture));
@@ -232,9 +285,40 @@ namespace SpaceEngineers.RTHWAccel
                 case DlssMode.Balanced: return "balanced";
                 case DlssMode.Performance: return "performance";
                 case DlssMode.UltraPerformance: return "ultra-performance";
+                case DlssMode.Auto: return "auto";
                 default: return "native";
             }
         }
+
+        internal static string TracingQualityName(TracingQuality quality) =>
+            quality == TracingQuality.Low ? "low" : quality == TracingQuality.Medium ? "medium" : "high";
+
+        internal static TracingQuality ParseTracingQuality(string text, TracingQuality fallback)
+        {
+            switch ((text ?? "").Trim().ToLowerInvariant())
+            {
+                case "high": return TracingQuality.High;
+                case "medium": return TracingQuality.Medium;
+                case "low": return TracingQuality.Low;
+                default: return fallback;
+            }
+        }
+
+        // [RayTracing] TextureQuality: -1 for game, else the MyTextureQuality value (0 low, 1 medium, 2 high).
+        internal static int ParseTextureQuality(string text, int fallback)
+        {
+            switch ((text ?? "").Trim().ToLowerInvariant())
+            {
+                case "game": return -1;
+                case "high": return 2;
+                case "medium": return 1;
+                case "low": return 0;
+                default: return fallback;
+            }
+        }
+
+        internal static string TextureQualityName(int quality) =>
+            quality == 2 ? "high" : quality == 1 ? "medium" : quality == 0 ? "low" : "game";
 
         internal static string FrameGenerationName(FrameGenerationMode mode)
         {
@@ -433,6 +517,7 @@ namespace SpaceEngineers.RTHWAccel
                 case "balanced": return DlssMode.Balanced;
                 case "performance": return DlssMode.Performance;
                 case "ultra-performance": case "ultraperformance": return DlssMode.UltraPerformance;
+                case "auto": return DlssMode.Auto;
                 default: return fallback;
             }
         }
