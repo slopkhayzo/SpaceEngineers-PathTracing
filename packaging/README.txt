@@ -13,6 +13,11 @@ ray-tracing hardware:
   character suits
 - Bullet holes and the other decals the game projects onto blocks
 - One bounce of indirect light, diffuse and glossy
+- Grass lit by the traced light: shadows of trees, ships and hills, light
+  from the sky, bounced light and lamps; grass shades itself and the ground
+  under it
+- Reflections of the traced scene on windows and other glass, sharp on
+  clear glass and blurred on frosted glass
 - Denoised by NVIDIA DLSS Ray Reconstruction on GeForce RTX GPUs, and on
   other GPUs by the plugin's own filter, then anti-aliased or upscaled by
   AMD FSR
@@ -21,21 +26,25 @@ ray-tracing hardware:
   FSR Frame Generation on any GPU
 
 The game still draws everything else as usual: fog, atmosphere, clouds,
-glass and other transparent surfaces, particles, post-processing and the
-HUD. Only what you see changes: the simulation, the game's files and your
-saves are untouched.
+glass (with the traced reflections) and other transparent surfaces,
+particles, post-processing and the HUD. Only what you see changes: the
+simulation, the game's files and your saves are untouched.
 
-Version 0.5.0 adds AMD FSR. With the plugin's own filter (GPUs without
-Ray Reconstruction), FSR anti-aliases the traced light at full resolution,
-or traces it smaller and upscales it in the lower modes. FSR Frame
-Generation runs on any GPU the plugin runs on, and both frame generators
-now work with either denoiser. The plugin's own filter is also much
-sharper than in 0.4.0. AMD GPUs are untested (see "Not covered").
+Version 0.6.0 makes the path tracing cheaper and adds settings to trade
+detail for speed. By default the light is now traced at a lower resolution
+and upscaled (UpscalingMode = auto: quality at 1920x1080), which about
+halves its cost; at the same settings it costs about 12 % less than in
+0.5.0 in ships and stations. TracingQuality (high, medium or low) sets what
+each traced pixel spends, and the textures the path tracer reads follow the
+game's Texture quality, to save video memory (the log warns when the GPU
+runs out of it). Grass now takes the traced light, and windows and other
+glass reflect the traced scene. AMD GPUs are still untested (see "Not
+covered").
 
 Requirements
 ------------
 - Space Engineers for Windows (Steam). Developed and tested with version
-  1.211.017.
+  1.211.019.
 - A GPU with DirectX Raytracing 1.1 (GeForce RTX 20 series or newer, Radeon
   RX 6000 series or newer, Intel Arc) and a current driver, on Windows 10
   (21H2 or newer) or Windows 11. Without DirectX Raytracing 1.1 the
@@ -54,11 +63,22 @@ local files > Bin64).
 
 Performance
 -----------
-By default the light is traced at the game's full resolution every frame.
-On a GeForce RTX 4090 at 1920x1080 this takes about 8 ms of GPU time per
-frame in ships and stations, and 8 to 14 ms on planets and in caves.
-Higher resolutions cost more; the lower upscaling modes (UpscalingMode
-below) cost less.
+The light is traced every frame, by default (UpscalingMode = auto) at a
+lower resolution than the game's and then upscaled: at 1920x1080, at
+1280x720. On a GeForce RTX 4090 at 1920x1080 this takes about 4.5 ms of
+GPU time per frame in ships and stations. At the game's full resolution
+(UpscalingMode = native) it takes about 8 to 9 ms there, and 8 to 14 ms on
+planets and in caves. Higher resolutions cost more. What lowers the cost,
+the largest savings first:
+- a lower upscaling mode (UpscalingMode below; performance traces a
+  quarter of the pixels: about 3 ms at 1920x1080),
+- a lower tracing quality (TracingQuality below),
+- the plugin's own filter in place of Ray Reconstruction (Denoiser).
+The plugin keeps its own copies of the textures it traces in video memory
+(several GB in large worlds at high texture quality). When the game and the
+plugin need more video memory than the GPU has, frames slow down a lot,
+and the log says so (look for "video memory"). A lower Texture quality in
+the game's graphics options lowers the plugin's textures too.
 
 Settings
 --------
@@ -73,19 +93,31 @@ there take effect the next time the game starts. The main ones, under
 - Denoiser chooses between DLSS Ray Reconstruction and the plugin's own
   filter.
 - UpscalingMode (DlssMode before 0.5.0, still read) sets the resolution the
-  light is traced at: native (the default) traces it at the game's
-  resolution; quality, balanced, performance and ultra-performance trace it
-  smaller and let Ray Reconstruction, or AMD FSR after the plugin's filter,
-  upscale it: cheaper, softer.
+  light is traced at: native traces it at the game's resolution; quality,
+  balanced, performance and ultra-performance trace it smaller and let Ray
+  Reconstruction, or AMD FSR after the plugin's filter, upscale it: cheaper,
+  softer. auto (the default) picks quality with AMD FSR, and with Ray
+  Reconstruction one by the game's resolution: quality up to 1920x1200,
+  balanced at 1440p, performance at 4K.
 - Upscaler: with the plugin's filter, auto (the default) lets AMD FSR
   anti-alias the light (native) or upscale it (the lower modes); off keeps
   the filter alone at the game's resolution, as in 0.4.0. FsrSharpness adds
   FSR's sharpening (0 to 1).
+- TracingQuality = high (the default), medium or low sets what each traced
+  pixel spends: medium and low take fewer light samples and let rougher
+  surfaces reuse the bounced light for their reflections; low also traces
+  the bounced light on only half the pixels each frame. Cheaper, noisier.
+- TextureQuality = game (the default: as the game's Texture quality), high,
+  medium or low sets the detail of the textures the path tracer reads, to
+  save video memory.
 - DecalLights = false makes glowing decals only glow, as in the game,
   without lighting their surroundings.
 - LightTree = false traces lamps and glowing surfaces within 32 m of the
   camera only, as 0.2.0 did (beyond that, the game's own lamp light): a
   little cheaper.
+- Grass = false keeps the game's own light on grass (cheaper in grass
+  fields); GrassShadows = false stops grass shading itself.
+- GlassReflections = false keeps the game's own reflections on glass.
 - FrameGeneration = off, auto, dlss or fsr chooses frame generation (see
   below).
 Set Enabled = false under [General] to switch the plugin off without
@@ -132,8 +164,11 @@ install it once.
 
 Not covered
 -----------
-- Grass and glass are not ray traced: they keep the game's look. Light
-  passes through glass.
+- Grass casts no shadows onto other things, and light passes through
+  glass.
+- Glass that reflects only a little, such as a cockpit's canopy seen from
+  inside, keeps the game's own reflections: tracing them would cost almost
+  as much as the rest of the light where such glass fills the view.
 - Decals do not show in reflections.
 - Textures seen at a grazing angle look blurrier than in the game: the
   traced surfaces are not filtered anisotropically yet.

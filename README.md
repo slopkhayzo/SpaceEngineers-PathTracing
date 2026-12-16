@@ -10,13 +10,17 @@
 Path-traced lighting for *Space Engineers* (Steam, 64-bit), delivered as an
 ASI plugin like [SpaceEngineers.HighFPSFix](https://github.com/slopkhayzo/SpaceEngineers-HighFPS-RIL).
 
-**Status: 0.5.0.** The plugin replaces the game's lighting with light traced
+**Status: 0.6.0.** The plugin replaces the game's lighting with light traced
 by the GPU's ray-tracing hardware:
 - sunlight with soft shadows, and light from the sky;
 - the game's lamps, at any distance, with shadows;
 - light cast by glowing surfaces (screens, keypads, light strips, glowing
   decals, suits);
-- one bounce of indirect light, diffuse and glossy.
+- one bounce of indirect light, diffuse and glossy;
+- grass lit by the traced light (the shadows of trees, ships and hills,
+  sky light, bounced light, lamps), shading itself and the ground under it;
+- reflections of the traced scene on windows and other glass, sharp on clear
+  glass and blurred on frosted glass.
 
 The traced frame includes the blocks' own decals (labels, vent grilles,
 keyholes), the decals the game projects onto blocks (bullet holes and the
@@ -29,10 +33,10 @@ anti-aliased or upscaled by AMD FSR (FSR 3.1, or FSR 4 on the Radeons that
 support it). Frame generation is optional: NVIDIA DLSS Frame Generation on
 GeForce RTX 40 and 50 series GPUs, AMD FSR Frame Generation on any GPU. AMD
 GPUs are untested. The main settings are in the game's Options > Graphics >
-Path tracing. The game still draws fog, atmosphere, transparent surfaces,
-particles, post-processing and the HUD.
+Path tracing. The game still draws fog, atmosphere, transparent surfaces
+(glass with the traced reflections), particles, post-processing and the HUD.
 
-It needs a GPU with DirectX Raytracing 1.1 and Space Engineers 1.211.017.
+It needs a GPU with DirectX Raytracing 1.1 and Space Engineers 1.211.019.
 Installation, settings and known gaps are in the release README
 ([packaging/README.txt](packaging/README.txt)). The plan, the findings it
 rests on and the progress log are in the private
@@ -58,7 +62,9 @@ rests on and the progress log are in the private
   voxels, skinned characters and the decals projected onto them.
   The native core keeps bottom-level acceleration structures for its meshes,
   with their materials and textures, and rebuilds the top-level structure
-  each frame. The scene's lamps are mirrored too.
+  each frame. The textures are read again from the game's files, at the
+  detail of the game's texture quality (or the TextureQuality setting's).
+  The scene's lamps are mirrored too.
 - **Tracing.** Compute shaders with inline ray queries (DXR 1.1, shader
   model 6.5) trace jittered primary rays and the sun, sky, lamp and emissive
   light, plus one diffuse and one glossy bounce. A light grid around the
@@ -67,7 +73,11 @@ rests on and the progress log are in the private
   out to 8 km), filled from a light tree (a bounding volume hierarchy over
   every lamp and glowing surface, rebuilt each frame) only where the pixels
   need them. Light samples are reused across frames and between
-  neighbouring pixels.
+  neighbouring pixels. Three tracing qualities set what each pixel spends:
+  high draws 8 new light candidates per pixel and 4 at each bounce's hit;
+  medium draws half as many and lets rougher non-metal surfaces take their
+  reflection from the diffuse bounce; low lets every non-metal surface do so
+  and traces the diffuse bounce on half the pixels, weighted twice.
 - **Denoising and upscaling.** DLSS Ray Reconstruction (NVIDIA RTX), or the
   plugin's own spatio-temporal filter followed by AMD FSR Upscaling, whose
   output is composed over the game's surfaces. AMD's signed DLLs are loaded
